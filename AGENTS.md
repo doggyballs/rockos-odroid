@@ -1,0 +1,14 @@
+# Agent contract
+
+Read PLAN.md before work; claim stable task IDs in its ledger and record evidence before checking tasks off. Parent /home/agent/doggyballs/AGENTS.md defines GitHub identity when present.
+
+- Target ODROID-M1S Lite 2GB. Preserve functioning eMMC Ubuntu development baseline; production is independent SD boot.
+- User-authorized changes only. Never overwrite storage, reboot a shared board, change network access, or rotate credentials without coordination and a rollback path.
+- Use public vectors only. No real seeds, keys, wallet backups, passwords or private SSH keys in files, logs, screenshots, commits or tool arguments.
+- Keep firmware/kernel, userspace, and browser changes independently testable. Never diagnose boot stage from absence of HDMI/Ethernet alone.
+- Reuse prior RockOS-Pi conventions after reading them; do not import its entire build tree or unproven hardware claims.
+- Build/download output belongs under ignored artifacts/ or build/. Do not commit captured board images or network-identifying diagnostics.
+- Every behavioral change requires smoke evidence on the affected path. UI requires actual visible board/browser evidence; headless-only evidence must be labelled.
+- One integration owner for shared configuration. Agents report owned paths and verification commands; commits are focused, and PLAN.md remains current.
+- Development builds must be labelled network-enabled and unsuitable for real secrets. Production has no SSH/debug credentials and must satisfy offline/persistence gates.
+- Signature validity is not independent signer authentication. Preserve exact release pins and verification limitations.

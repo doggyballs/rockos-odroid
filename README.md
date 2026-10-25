@@ -1,0 +1,23 @@
+# RockOS ODROID
+
+Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
+
+**Status:** working vendor Ubuntu/eMMC baseline established on hardware; independent RockOS SD boot and appliance UI are not yet validated. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
+
+## Start here
+
+- [Development plan and task ledger](PLAN.md): phased acceptance gates and multi-agent ownership.
+- [Agent contract](AGENTS.md): safety, coordination and verification rules.
+- [Release verification](docs/release-verification.md): pinned EntropyLab v1.0.0 artifact workflow.
+
+The initial implementation verifies and stages the upstream self-contained HTML. It does not install a browser, change board startup, or flash storage:
+
+```sh
+python3 scripts/fetch_entropylab.py --gpg required
+```
+
+Requirements: Python 3 and GnuPG; internet access for the initial fetch. Downloads stay in ignored artifacts/. Signatures checked against keys obtained from the same release do not independently authenticate the publishers. See verification documentation for trust limits.
+
+Development uses the existing eMMC Ubuntu installation as a recoverable reference. Production targets standalone SD boot, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Kernel minimization follows working application and boot acceptance, not vice versa.
+
+No project license has been selected yet. Third-party source and binaries retain their own licenses; redistribution review is a release prerequisite.

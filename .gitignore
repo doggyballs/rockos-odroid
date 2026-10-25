@@ -1,0 +1,9 @@
+/artifacts/
+/build/
+/local/
+__pycache__/
+*.pyc
+.env
+*.img
+*.img.xz
+*.img.gz
