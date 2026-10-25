@@ -10,8 +10,9 @@ Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
 - [Agent contract](AGENTS.md): safety, coordination and verification rules.
 - [Release verification](docs/release-verification.md): pinned EntropyLab v1.0.0 artifact workflow.
 - [Native vendor runtime smoke](docs/vendor-runtime-smoke.md): observed results, temporary package/session changes, teardown, and remaining acceptance gaps.
+- [Restartable development launcher](docs/development-launcher.md): on the installed board run `sudo rockos-dev start`, `sudo rockos-dev status`, or `sudo rockos-dev stop`. Manual startup after reboot; no boot autostart enabled. Public test data only.
 
-The initial implementation verifies and stages the upstream self-contained HTML. It does not install a browser, change board startup, or flash storage:
+The acquisition script verifies and stages the upstream self-contained HTML on the workstation. This command does not install a browser, change board startup, or flash storage:
 
 ```sh
 python3 scripts/fetch_entropylab.py --gpg required

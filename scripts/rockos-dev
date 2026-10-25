@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Manual vendor-Ubuntu development session. Public test data only."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+BASE = Path('/opt/rockos-dev')
+RUN = Path('/run/rockos-dev')
+UNITS = ('rockos-dev-browser.service', 'rockos-dev-wm.service', 'rockos-dev-xorg.service')
+
+
+def command(args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def active(unit):
+    result = subprocess.run(['systemctl', 'show', unit, '-p', 'ActiveState', '--value'],
+                            capture_output=True, text=True, check=False)
+    return result.stdout.strip() in ('active', 'activating', 'deactivating', 'reloading')
+
+
+def trusted_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Expected root-owned, non-writable regular file: ' + str(path))
+    return path.read_bytes()
+
+
+def verified_artifact():
+    # Installation instructions make this whole tree root-owned. Do not accept
+    # mutable pins as an explanation for a changed application.
+    for directory in (BASE, BASE / 'releases'):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('Unsafe installation directory: ' + str(directory))
+    release = json.loads(trusted_file(BASE / 'release.json'))
+    version = release['release']
+    digest = release['html_sha256']
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise RuntimeError('Invalid release identifier')
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise RuntimeError('Invalid pinned digest')
+    version_dir = BASE / 'releases' / version
+    info = version_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Unsafe release directory')
+    data = trusted_file(version_dir / 'entropylab.html')
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError('INTEGRITY FAILURE: installed HTML does not match pinned SHA-256')
+    return release, data
+
+
+def stop():
+    # Stop only this launcher's named system units, never arbitrary X/browser processes.
+    for unit in UNITS:
+        if active(unit):
+            command(['systemctl', 'stop', unit])
+    if any(active(unit) for unit in UNITS):
+        raise RuntimeError('Session still active; refusing to remove runtime files')
+    if RUN.exists():
+        shutil.rmtree(RUN)
+    print('Development session stopped; RAM session files removed (not a secure-erasure guarantee).')
+
+
+def start(user):
+    account = pwd.getpwnam(user)
+    if account.pw_uid == 0:
+        raise RuntimeError('Browser must run as an unprivileged account')
+    release, data = verified_artifact()
+    if any(active(unit) for unit in UNITS) or Path('/tmp/.X11-unix/X0').exists():
+        raise RuntimeError('Display/session already exists; stop the existing session first')
+    if RUN.exists():
+        raise RuntimeError('Stale runtime directory; run rockos-dev stop first')
+    mount_type = command(['findmnt', '-n', '-o', 'FSTYPE', '-T', '/run'],
+                         capture_output=True, text=True).stdout.strip()
+    if mount_type != 'tmpfs':
+        raise RuntimeError('/run must be tmpfs')
+    RUN.mkdir(mode=0o755)
+    try:
+        # Snapshot exactly the bytes we hashed; browser user cannot alter this file.
+        (RUN / 'entropylab.html').write_bytes(data)
+        (RUN / 'entropylab.html').chmod(0o444)
+        for name in ('home', 'profile', 'tmp', 'xdg'):
+            directory = RUN / name
+            directory.mkdir(mode=0o700)
+            os.chown(directory, account.pw_uid, account.pw_gid)
+        prefs = '\n'.join([
+            'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+            'user_pref("startup.homepage_welcome_url", "");',
+            'user_pref("startup.homepage_welcome_url.additional", "");',
+            'user_pref("browser.aboutwelcome.enabled", false);',
+            'user_pref("browser.startup.page", 0);',
+            'user_pref("browser.startup.homepage", "about:blank");',
+            'user_pref("browser.shell.checkDefaultBrowser", false);',
+        ]) + '\n'
+        (RUN / 'profile/user.js').write_text(prefs)
+        os.chown(RUN / 'profile/user.js', account.pw_uid, account.pw_gid)
+        authority = RUN / 'Xauthority'
+        authority.touch(mode=0o600)
+        command(['xauth', '-f', str(authority), 'add', ':0', '.', secrets.token_hex(16)],
+                stdout=subprocess.DEVNULL)
+        os.chown(authority, account.pw_uid, account.pw_gid)
+        command(['systemd-run', '--unit=rockos-dev-xorg', '--collect',
+                 '/usr/lib/xorg/Xorg', ':0', 'vt7', '-nolisten', 'tcp',
+                 '-logfile', str(RUN / 'Xorg.log'), '-auth', str(authority)])
+        environment = dict(os.environ, DISPLAY=':0', XAUTHORITY=str(authority))
+        deadline = time.monotonic() + 20
+        while True:
+            ready = subprocess.run(['xdpyinfo'], env=environment, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=3, check=False)
+            if ready.returncode == 0:
+                break
+            if not active(UNITS[2]) or time.monotonic() >= deadline:
+                raise RuntimeError('Xorg failed to become ready; inspect system journal')
+            time.sleep(0.2)
+        common = ['--collect', '--property=User=' + user,
+                  '--property=Group=' + str(account.pw_gid),
+                  '--setenv=DISPLAY=:0', '--setenv=XAUTHORITY=' + str(authority),
+                  '--setenv=HOME=' + str(RUN / 'home'),
+                  '--setenv=TMPDIR=' + str(RUN / 'tmp'),
+                  '--setenv=XDG_RUNTIME_DIR=' + str(RUN / 'xdg')]
+        command(['systemd-run', '--unit=rockos-dev-wm'] + common + ['/usr/bin/openbox'])
+        command(['systemd-run', '--unit=rockos-dev-browser'] + common +
+                ['/usr/bin/firefox', '--no-remote', '--profile', str(RUN / 'profile'),
+                 '--kiosk', 'file://' + str(RUN / 'entropylab.html')])
+        time.sleep(2)
+        if not all(active(unit) for unit in UNITS):
+            raise RuntimeError('A development session service failed to start')
+        print('DEVELOPMENT ONLY: network remains enabled; public test vectors only.')
+        print('Release:', release['release'], '\nSHA-256:', release['html_sha256'])
+        print('Started on HDMI/VT7. No boot autostart enabled. Use sudo rockos-dev stop when finished.')
+    except BaseException:
+        stop()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('start', 'stop', 'status'))
+    parser.add_argument('--user', default='odroid', help='unprivileged browser account (default: odroid)')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('run with sudo; only Xorg/session management run privileged')
+    os.umask(0o022)
+    with open('/run/rockos-dev.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == 'start':
+            start(args.user)
+        elif args.action == 'stop':
+            stop()
+        else:
+            release, _ = verified_artifact()
+            print('Installed:', release['release'], 'SHA-256 matches', release['html_sha256'])
+            for unit in UNITS:
+                print(unit, 'running' if active(unit) else 'inactive')
+            if (RUN / 'entropylab.html').exists():
+                digest = hashlib.sha256(trusted_file(RUN / 'entropylab.html')).hexdigest()
+                if digest != release['html_sha256']:
+                    raise RuntimeError('INTEGRITY FAILURE: runtime snapshot differs from pin')
+                print('Runtime snapshot SHA-256 matches pin')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        print('rockos-dev:', error, file=sys.stderr)
+        sys.exit(1)

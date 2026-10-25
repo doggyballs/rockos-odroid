@@ -1,3 +1,5 @@
+Historical smoke record: for the current restartable manual session, use [development-launcher.md](development-launcher.md). Its persistent installation and system-service lifecycle supersede the ad-hoc user-service commands below.
+
 # Vendor Ubuntu native runtime smoke — 2026-10-25
 
 ## Result and limits
