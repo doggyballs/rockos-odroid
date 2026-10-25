@@ -12,3 +12,4 @@ Read PLAN.md before work; claim stable task IDs in its ledger and record evidenc
 - One integration owner for shared configuration. Agents report owned paths and verification commands; commits are focused, and PLAN.md remains current.
 - Development builds must be labelled network-enabled and unsuitable for real secrets. Production has no SSH/debug credentials and must satisfy offline/persistence gates.
 - Signature validity is not independent signer authentication. Preserve exact release pins and verification limitations.
+- Preserve EntropyLab's selected upstream artifact byte-for-byte: no UI/logic forks, rebundling, script/style injection or replacement crypto. Version/provenance/installer controls are separate RockOS surfaces; read docs/application-provenance.md. Edge means a resolved immutable commit/artifact with explicit evidence, never silent moving-branch updates.

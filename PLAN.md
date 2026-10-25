@@ -50,6 +50,9 @@ Dependencies: P01, P02; P05 before boot/startup changes.
 - [ ] P14 Exercise public-vector BIP39/BIP32/address derivation, QR rendering, worker-backed functions, import/export paths and clear/end-session behavior. Define a bounded feature matrix from v1.0.0 documentation; do not claim every feature from one derivation.
 - [ ] P15 Measure startup time, idle/peak RAM, CPU and memory pressure with normal workflows on 2GB. Record actual workloads and thresholds before optimization. Confirm no swap-based secret persistence in production design.
 - [ ] P16 Run disconnected operation and observe network requests, not just navigator.onLine. Check file:// behavior for workers/WASM/downloads; if loopback serving is necessary, document why and bind only to loopback.
+- [ ] P17 Establish the immutable application provenance contract and source-to-artifact attribution for release and edge candidates. Requirements: docs/application-provenance.md. Investigate upstream's actual build/CI assets before promising arbitrary-commit builds.
+- [ ] P18 Implement separate RockOS version/provenance surface showing full expected/measured hashes, exact source identity, signature results and key-authentication limits without modifying or injecting into EntropyLab.
+- [ ] P19 Verify selected artifact before launch, reject mismatches and preserve unchanged bytes through packaging/installation/execution. Exercise real release and edge candidates, explicit unknown provenance, and independent external verification.
 
 Gate: real app runs visibly on exact board with public vectors; dependencies and functional gaps enumerated; no kernel trimming yet.
 
@@ -99,6 +102,8 @@ Gate: production policy enforced and measured, app matrix passes, no dev backdoo
 - [ ] P51 Publish image, checksums, signed provenance, pinned source manifest, build instructions, licenses and recovery instructions. Keep production flashing instructions distinct from development commands.
 - [ ] P52 Document supported board/display/card combinations and known limitations. Test on additional hardware before broad compatibility claims.
 - [ ] P53 Define offline update/rollback process and browser/kernel/EntropyLab security review cadence; rebuilding old vendor kernel is not a long-term maintenance policy.
+- [ ] P54 Implement companion installer with release/experimental-edge selection and normal/advanced verification views. Advanced mode exposes hashes, manifests, signatures, fingerprints, independent trust inputs and reproducible external verification commands; no silent verification bypass.
+- [ ] P55 Implement offline update bundles with appliance-side verification, explicit version activation outside wallet sessions, interrupted-install recovery and known-good rollback. Prove unchanged upstream bytes and user-visible provenance end to end on both display profiles.
 
 ## Decisions and open questions
 
@@ -110,6 +115,8 @@ This is the canonical decision register. Agents must update the status, rational
 - **D02 — Separate system and transfer media:** do not use a partition on the boot SD as the normal transfer channel. Separate partitions are not a security boundary when another computer can access the entire card. SD-based transfers remain a candidate, not a completed feature.
 - **D03 — Preserve development baseline:** retain working eMMC Ubuntu. Independent SD boot remains a development/recovery deliverable (P30–P35), not a final production-medium decision. No further eMMC overwrite is authorized by this direction.
 - **D04 — Production posture:** read-only system, volatile runtime state, no networking; do not assume either SD or eMMC inherently provides boot integrity or hardware write protection. Do not remove a running system's boot SD; RAM-only operation is not planned.
+- **D05 — Unmodified upstream EntropyLab is a core product invariant:** preserve the exact selected upstream application artifact, UI and business logic. No repackaging or runtime injection into the page. RockOS versioning/verification controls live separately. See [application provenance contract](docs/application-provenance.md).
+- **D06 — Transparent version selection and companion installer direction:** default tagged releases, opt-in commit-pinned edge candidates, full hashes and honest signature/trust reporting. A companion installer provides normal and advanced self-verification workflows; production stays offline. UI/toolkit/platform scope and exact upstream edge artifact route remain open.
 
 ### Open decision register
 
@@ -122,6 +129,9 @@ This is the canonical decision register. Agents must update the status, rational
 | Q05 | Exact display/profile compatibility and selection process? | Prove HDMI and Vu8S independently, touch and on-screen keyboard included. Record DT overlays, compositor patches, input mapping and profile-labelled artifacts. Do not claim simultaneous support. | P13 and P50 |
 | Q06 | Full EntropyLab acceptance matrix and unsupported features? | Enumerate advertised v1.0.0 workflows with public test data; prioritize entropy/key/address workflows first, then record remaining coverage explicitly. | Phase 1 gate |
 | Q07 | Recovery completeness and production update/rollback procedure? | Existing boot archive and 16MiB prefix are not a full backup. Prove recovery route before boot changes, and later verify update integrity and rollback for the chosen medium. | P05 and P53 |
+| Q08 | How does upstream produce an artifact for a particular edge commit? | Inspect real CI/build provenance; distinguish upstream published bytes from local builds and refuse invented commit associations. | P17/P54 |
+| Q09 | Which signing keys/trust policy and unsigned-edge rules should ship? | Independently authenticate fingerprints where possible; define unknown, missing, expired/revoked and offline-stale evidence behavior. A bundled key alone is not authenticated identity. | P18/P54/P55 |
+| Q10 | Companion installer platforms, UI and scope? | Choose supported desktop systems and toolkit; decide application-bundle preparation versus separately authorized OS-media flashing. Preserve independent command-line verification and no secret handling. | P54 implementation |
 
 Safe baseline acquisition and read-only runtime inventory do not wait for these decisions. Production release does.
 
