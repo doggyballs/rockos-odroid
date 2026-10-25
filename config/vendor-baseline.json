@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "board": "ODROID-M1S Lite 2GB",
+  "evidence": "Historical SSH capture; local artifact hashes rechecked 2026-10-25. Not a new boot test.",
+  "os": "Ubuntu 20.04.6 LTS",
+  "kernel_release": "5.10.0-odroid-arm64",
+  "kernel_build": "5.10.198-202504021340~focal",
+  "firmware_identification": {
+    "bl31": "v1.44",
+    "uboot": "1e8c8a6913-04/07/2025",
+    "source_reproduction_verified": false
+  },
+  "storage": {
+    "boot_medium": "eMMC",
+    "boot_partition": "512 MiB ext2",
+    "root_partition": "ext4",
+    "boot_method": "boot.scr loads kernel, initramfs and DTB then booti",
+    "root_identifier_migration": "Regenerate embedded root UUID for new root filesystem"
+  },
+  "ethernet_phy_address": 0,
+  "artifacts": [
+    {
+      "filename": "rockos-working-baseline.tgz",
+      "sha256": "6bab14fcba8de9b6317b7d64a98e4a49868026b0b1cb2676703b37596bf86a06"
+    },
+    {
+      "filename": "rockos-emmc-prefix.bin",
+      "sha256": "c742b899b623fca243322f47bd2d41a00e2b68b26c0a265aa3d72e2417cac447",
+      "length_bytes": 16777216
+    }
+  ],
+  "full_recovery_backup": false,
+  "redistribution_authorized": false,
+  "upstream_reference": "https://wiki.odroid.com/odroid-m1s/odroid-m1s"
+}

@@ -31,9 +31,9 @@ Prior mistakes to avoid: bare `sync` is not a dd operand (use conv=fsync); absen
 ## Phase 0 — repository, provenance and recovery
 
 - [ ] P00 Commit this plan, agent rules, README and ignore rules; push to dedicated repository.
-- [ ] P01 Implement pinned EntropyLab release fetch/verification; retain release manifests/signatures separately from runtime payload. Smoke real fetch, checksum mismatch rejection and isolated signature verification. Distinguish valid signature from independently authenticated signer identity.
-- [ ] P02 Inventory prior RockOS-Pi build and licensing; document what to reuse, what failed, and exact upstream source pins. Do not copy a failed profile wholesale.
-- [ ] P03 Produce a sanitized baseline manifest suitable for Git: hashes, versions, hardware identity, boot partition layout, source links. Keep full logs/dumps outside Git.
+- [x] P01 Implement pinned EntropyLab release fetch/verification; retain release manifests/signatures separately from runtime payload. Smoke real fetch, checksum mismatch rejection and isolated signature verification. Distinguish valid signature from independently authenticated signer identity.
+- [x] P02 Inventory prior RockOS-Pi build and licensing; document what to reuse, what failed, and exact upstream source pins. Do not copy a failed profile wholesale.
+- [x] P03 Produce a sanitized baseline manifest suitable for Git: hashes, versions, hardware identity, boot partition layout, source links. Keep full logs/dumps outside Git.
 - [ ] P04 Establish SSH key access with restricted local permissions, test a second login before removing any old access, then coordinate changing default credentials. Never write passwords into scripts or Git.
 - [ ] P05 Establish a recovery route before boot changes: preserve current installation externally or document and test vendor reinstall media; verify UART capture if available. Record exactly what recovery restores.
 

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/OogaBoogaX/entropylab",
+  "release": "v1.0.0",
+  "source_commit": "c1037ba3a20d0c6db1b3265a7385b2944ce827e6",
+  "release_url": "https://github.com/OogaBoogaX/entropylab/releases/tag/v1.0.0",
+  "asset_base_url": "https://github.com/OogaBoogaX/entropylab/releases/download/v1.0.0",
+  "html_asset": "entropylab.html",
+  "html_sha256": "bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d",
+  "manifest_asset": "SHA256SUMS.txt",
+  "signature_asset": "SHA256SUMS.asc",
+  "keys_asset": "KEYS",
+  "published_primary_fingerprints": [
+    "3428CBB54C369D8AF14EF600C801EE1D5285101E",
+    "64434EE48A96C38E78B7875F4E7E416EE17D237C",
+    "542ECCA3B5CB74CEC95729B392C21496202E3774",
+    "63EF760EE641A58516D54930F0B7D606C6FD9D52"
+  ],
+  "key_authentication": "Fingerprints and KEYS are published by the same upstream release; not independently authenticated."
+}
