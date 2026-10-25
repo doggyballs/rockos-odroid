@@ -2,7 +2,7 @@
 
 ## Goal and completion contract
 
-Build a reproducible, offline EntropyLab appliance for **ODROID-M1S Lite, RK3566, 2GB LPDDR4, 32GB eMMC**. Development may use Ubuntu/eMMC, SSH and LAN. Production must cold-boot independently from removable SD, launch the local application, avoid unintended persistent sensitive state, and have networking disabled. A development build is not an air-gapped or security-certified product.
+Build a reproducible, offline EntropyLab appliance for **ODROID-M1S Lite, RK3566, 2GB LPDDR4, 32GB eMMC**. Development may use Ubuntu/eMMC, SSH and LAN. Independent SD boot remains a development/recovery deliverable; production OS storage (SD or eMMC) is an open decision, not a presumed security property. Production must launch the local application, avoid unintended persistent sensitive state, and have networking disabled. Support HDMI and Vu8S through separate build profiles. A development build is not an air-gapped or security-certified product.
 
 Application baseline: EntropyLab v1.0.0, source commit `c1037ba3a20d0c6db1b3265a7385b2944ce827e6`, released HTML SHA-256 `bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`. Use public test vectors only throughout development. Do not enter real wallet secrets through SSH, PiKVM, browser automation or logs.
 
@@ -100,12 +100,30 @@ Gate: production policy enforced and measured, app matrix passes, no dev backdoo
 - [ ] P52 Document supported board/display/card combinations and known limitations. Test on additional hardware before broad compatibility claims.
 - [ ] P53 Define offline update/rollback process and browser/kernel/EntropyLab security review cadence; rebuilding old vendor kernel is not a long-term maintenance policy.
 
-## Open decisions (do not block safe baseline work)
+## Decisions and open questions
 
-1. Production display: HDMI/PiKVM only initially; confirm whether Vu8S/DSI/touch support from prior project remains required.
-2. Production data transfer: confirm QR-only versus explicitly enabled USB import/export; physical networking remains disabled by default.
-3. Scope of application acceptance: baseline all advertised stations with public data, prioritize core entropy/key/address workflow first; enumerate unsupported features explicitly.
-4. Default development recovery: preserve eMMC Ubuntu; no destructive changes without a target-specific checkpoint.
+This is the canonical decision register. Agents must update the status, rationale and linked acceptance tasks when resolving a question; do not silently convert a preference into a requirement. Decisions recorded 2026-10-25 reflect the user's approval of the display and separate-media recommendation. Integrator owns this register; hardware-dependent questions require measured evidence before closure.
+
+### Agreed direction
+
+- **D01 — Both displays:** target HDMI and Vu8S with separate profiles from the same source tree. Vu8S includes touch and on-screen keyboard. Simultaneous output and automatic switching are not baseline requirements. Apply P13/P14/P50 to both profiles; hardware support remains unverified.
+- **D02 — Separate system and transfer media:** do not use a partition on the boot SD as the normal transfer channel. Separate partitions are not a security boundary when another computer can access the entire card. SD-based transfers remain a candidate, not a completed feature.
+- **D03 — Preserve development baseline:** retain working eMMC Ubuntu. Independent SD boot remains a development/recovery deliverable (P30–P35), not a final production-medium decision. No further eMMC overwrite is authorized by this direction.
+- **D04 — Production posture:** read-only system, volatile runtime state, no networking; do not assume either SD or eMMC inherently provides boot integrity or hardware write protection. Do not remove a running system's boot SD; RAM-only operation is not planned.
+
+### Open decision register
+
+| ID | Question / candidates | Evidence needed to close | Due before |
+|---|---|---|---|
+| Q01 | Production OS: eMMC + separate transfer media, or SD + dedicated USB SD reader? | Compare boot integrity, recovery, physical access, update procedure and actual board behavior. Do not select on removability alone. | Production storage implementation, P41/P43 |
+| Q02 | How to address SD boot priority if eMMC is selected? | Determine whether an enforceable boot policy exists; test inserted transfer media at cold boot/reboot using controlled public fixtures. A later U-Boot setting may not control ROM loader selection. If no enforceable protection exists, explicitly accept the residual risk or choose a different transfer path. | Q01 closure and P40 |
+| Q03 | Transfer interface: onboard SD or USB SD reader; is QR also needed? | Validate chosen reader/slot and insertion/removal behavior. Define explicit import/export actions, read-only imports, controlled export writes and no autorun/unrestricted automount. | P43 |
+| Q04 | Which data may leave the appliance, and may secret-bearing exports be enabled? | Separate watch-only/public data and transactions from seed/private-key backups. Agree explicit user policy and warnings. Deleted flash files are not guaranteed erased; moving secrets to an online computer defeats their isolation. | P14 acceptance matrix and P43 |
+| Q05 | Exact display/profile compatibility and selection process? | Prove HDMI and Vu8S independently, touch and on-screen keyboard included. Record DT overlays, compositor patches, input mapping and profile-labelled artifacts. Do not claim simultaneous support. | P13 and P50 |
+| Q06 | Full EntropyLab acceptance matrix and unsupported features? | Enumerate advertised v1.0.0 workflows with public test data; prioritize entropy/key/address workflows first, then record remaining coverage explicitly. | Phase 1 gate |
+| Q07 | Recovery completeness and production update/rollback procedure? | Existing boot archive and 16MiB prefix are not a full backup. Prove recovery route before boot changes, and later verify update integrity and rollback for the chosen medium. | P05 and P53 |
+
+Safe baseline acquisition and read-only runtime inventory do not wait for these decisions. Production release does.
 
 ## Work ledger
 

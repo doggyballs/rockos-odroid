@@ -18,6 +18,6 @@ python3 scripts/fetch_entropylab.py --gpg required
 
 Requirements: Python 3 and GnuPG; internet access for the initial fetch. Downloads stay in ignored artifacts/. Signatures checked against keys obtained from the same release do not independently authenticate the publishers. See verification documentation for trust limits.
 
-Development uses the existing eMMC Ubuntu installation as a recoverable reference. Production targets standalone SD boot, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Kernel minimization follows working application and boot acceptance, not vice versa.
+Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; production SD versus eMMC storage is unresolved. Target separate HDMI and Vu8S profiles, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
 
 No project license has been selected yet. Third-party source and binaries retain their own licenses; redistribution review is a release prerequisite.

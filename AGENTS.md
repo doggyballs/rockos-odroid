@@ -2,7 +2,7 @@
 
 Read PLAN.md before work; claim stable task IDs in its ledger and record evidence before checking tasks off. Parent /home/agent/doggyballs/AGENTS.md defines GitHub identity when present.
 
-- Target ODROID-M1S Lite 2GB. Preserve functioning eMMC Ubuntu development baseline; production is independent SD boot.
+- Target ODROID-M1S Lite 2GB with separate HDMI and Vu8S profiles. Preserve functioning eMMC Ubuntu development baseline. Independent SD boot remains a development/recovery deliverable; production OS medium is unresolved. Keep system and transfer media separate; consult PLAN.md's decision register before storage/display changes.
 - User-authorized changes only. Never overwrite storage, reboot a shared board, change network access, or rotate credentials without coordination and a rollback path.
 - Use public vectors only. No real seeds, keys, wallet backups, passwords or private SSH keys in files, logs, screenshots, commits or tool arguments.
 - Keep firmware/kernel, userspace, and browser changes independently testable. Never diagnose boot stage from absence of HDMI/Ethernet alone.
