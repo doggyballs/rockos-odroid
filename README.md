@@ -2,13 +2,14 @@
 
 Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
 
-**Status:** working vendor Ubuntu/eMMC baseline established on hardware; independent RockOS SD boot and appliance UI are not yet validated. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
+**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 rendered on the actual board using a temporary Firefox/Xorg session; public BIP84 addresses matched and QR rendered. Independent RockOS SD boot, production Cog/WPE runtime, physical HDMI/input confirmation and Vu8S remain unvalidated. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
 
 ## Start here
 
 - [Development plan and task ledger](PLAN.md): phased acceptance gates and multi-agent ownership.
 - [Agent contract](AGENTS.md): safety, coordination and verification rules.
 - [Release verification](docs/release-verification.md): pinned EntropyLab v1.0.0 artifact workflow.
+- [Native vendor runtime smoke](docs/vendor-runtime-smoke.md): observed results, temporary package/session changes, teardown, and remaining acceptance gaps.
 
 The initial implementation verifies and stages the upstream self-contained HTML. It does not install a browser, change board startup, or flash storage:
 

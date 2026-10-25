@@ -43,7 +43,7 @@ Gate: repository pushed, artifact provenance recorded, working eMMC remains usab
 
 Dependencies: P01, P02; P05 before boot/startup changes.
 
-- [ ] P10 Inventory installed browsers/compositors, DRM devices, display modes, input devices, kernel modules and available package versions over SSH. Read-only first.
+- [x] P10 Inventory installed browsers/compositors, DRM devices, display modes, input devices, kernel modules and available package versions over SSH. Read-only inventory completed before package installation; see docs/vendor-runtime-smoke.md.
 - [ ] P11 Select runtime using existing RockOS conventions: first assess Cog/WPE + Cage/Wayland; retain Chromium as comparison if required APIs are missing. Record actual versions, architecture availability, license and security-maintenance implications before committing to a stack.
 - [ ] P12 Deploy verified HTML to a versioned development directory, with an unprivileged launcher and temporary profile/storage. Keep host network available for debugging; clearly label development mode. No browser --no-sandbox workaround.
 - [ ] P13 Launch on physical HDMI, capture visual evidence, exercise keyboard/mouse and any required touch device. Check console/errors and WASM initialization. A headless pass does not satisfy HDMI acceptance.
@@ -133,7 +133,12 @@ Safe baseline acquisition and read-only runtime inventory do not wait for these 
 | P01 | ReleaseTooling + integrator verification | complete | 5be2286; real fetch and rejection smoke below | none |
 | P02 | PriorBuildResearch + integrator | complete | 5be2286; docs/prior-build-review.md | none |
 | P03 | Integrator | complete | 5be2286; config/vendor-baseline.json | B05 |
-| P04 | Integrator | pending | Key-only SSH rejected; coordinate secure access setup | none |
+| P04 | Integrator | partial | Dedicated key installed; independent BatchMode login passed; default-password rotation pending operator coordination | none |
+| P10 | Integrator | complete | docs/vendor-runtime-smoke.md; native read-only inventory | P04 access |
+| P11 | Integrator | partial | Available Cog/WPE too old to reproduce intended stack; Firefox 136 compatibility probe passed, production runtime unresolved | P10 |
+| P12 | Integrator | partial | Pinned HTML hash matched on board; unprivileged RAM-profile probe; versioned staging/launcher still pending | P01/P11 |
+| P13 | Integrator | partial | Live 1280x720 board X surface captured, XTEST input worked; independent HDMI capture/physical HID and Vu8S pending | P12 |
+| P14 | Integrator | partial | Public BIP84 first two receive addresses match specification; QR renders; end-session closes app tab but reveals Firefox first-run tab; full matrix pending | P13 |
 
 ## Evidence log
 
@@ -144,3 +149,5 @@ Safe baseline acquisition and read-only runtime inventory do not wait for these 
 2026-10-25, 5be2286: CLI smoke against temporary local fixtures passed for valid release; altered HTML, mismatching manifest, duplicate manifest entry, invalid signature and missing KEYS each failed nonzero and preserved previously published HTML. Temporary fixtures removed. `sha256sum` of both preserved baseline artifacts matched the historical digests recorded above.
 
 2026-10-25: `git push -u origin main` succeeded for 6376f20 and 5be2286. Key-only SSH to the known development board reached authentication but was rejected. No board packages, startup files, credentials, storage or boot configuration changed. Next hardware task is secure SSH access followed by read-only runtime inventory (P04/P10); no UI smoke has occurred in this repository yet.
+
+2026-10-25, native runtime milestone: dedicated SSH key access and initial read-only inventory succeeded. Installed development Firefox/Xorg/Openbox packages without replacing the kernel or enabling kiosk startup. Verified release ran on the board, public BIP84 addresses matched, and QR rendered. Live X surface evidence is retained under ignored artifacts/board-smoke-20261025/. Independent PiKVM/video and physical input verification remain pending. After End Session exposed Firefox's first-run Privacy Notice tab, stopped all transient browser/display services and removed their RAM session directory. Packages and dedicated access key remain. Full evidence, security limits and reproduction procedure: [vendor runtime smoke](docs/vendor-runtime-smoke.md). P04 and P11–P16 are not fully accepted.
