@@ -30,7 +30,7 @@ Prior mistakes to avoid: bare `sync` is not a dd operand (use conv=fsync); absen
 
 ## Phase 0 — repository, provenance and recovery
 
-- [ ] P00 Commit this plan, agent rules, README and ignore rules; push to dedicated repository.
+- [x] P00 Commit this plan, agent rules, README and ignore rules; push to dedicated repository.
 - [x] P01 Implement pinned EntropyLab release fetch/verification; retain release manifests/signatures separately from runtime payload. Smoke real fetch, checksum mismatch rejection and isolated signature verification. Distinguish valid signature from independently authenticated signer identity.
 - [x] P02 Inventory prior RockOS-Pi build and licensing; document what to reuse, what failed, and exact upstream source pins. Do not copy a failed profile wholesale.
 - [x] P03 Produce a sanitized baseline manifest suitable for Git: hashes, versions, hardware identity, boot partition layout, source links. Keep full logs/dumps outside Git.
@@ -111,11 +111,18 @@ Gate: production policy enforced and measured, app matrix passes, no dev backdoo
 
 | Task | Owner | Status | Paths / evidence | Dependencies |
 |---|---|---|---|---|
-| P00 | Integrator | active | PLAN.md, AGENTS.md, README.md, .gitignore | none |
-| P01 | ReleaseTooling + integrator verification | active | scripts/fetch_entropylab.py, config/entropylab-release.json, docs/release-verification.md | none |
-| P02 | PriorBuildResearch + integrator | active | prior RockOS-Pi read-only review | none |
-| P03 | Integrator | pending | sanitized baseline manifest | B05 |
+| P00 | Integrator | complete | 6376f20; pushed main | none |
+| P01 | ReleaseTooling + integrator verification | complete | 5be2286; real fetch and rejection smoke below | none |
+| P02 | PriorBuildResearch + integrator | complete | 5be2286; docs/prior-build-review.md | none |
+| P03 | Integrator | complete | 5be2286; config/vendor-baseline.json | B05 |
+| P04 | Integrator | pending | Key-only SSH rejected; coordinate secure access setup | none |
 
 ## Evidence log
 
-2026-10-25: Plan initialized from observed board sessions and preserved baseline. Historical B01-B05 evidence exists outside Git; it does not certify any new image. Current repository initialization and release tooling verification will be recorded here after execution.
+2026-10-25: Plan initialized from observed board sessions and preserved baseline. Historical B01-B05 evidence exists outside Git; it does not certify any new image.
+
+2026-10-25, 5be2286: `python3 scripts/fetch_entropylab.py --gpg required` fetched the real v1.0.0 release, matched the pinned HTML digest and manifest, and verified all four signatures using an isolated GnuPG home. Keys were not independently authenticated; source commit was not rebuilt/verified.
+
+2026-10-25, 5be2286: CLI smoke against temporary local fixtures passed for valid release; altered HTML, mismatching manifest, duplicate manifest entry, invalid signature and missing KEYS each failed nonzero and preserved previously published HTML. Temporary fixtures removed. `sha256sum` of both preserved baseline artifacts matched the historical digests recorded above.
+
+2026-10-25: `git push -u origin main` succeeded for 6376f20 and 5be2286. Key-only SSH to the known development board reached authentication but was rejected. No board packages, startup files, credentials, storage or boot configuration changed. Next hardware task is secure SSH access followed by read-only runtime inventory (P04/P10); no UI smoke has occurred in this repository yet.
