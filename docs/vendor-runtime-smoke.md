@@ -97,3 +97,62 @@ Use only public vectors. These commands do **not** disable Firefox background ne
 - Independent HDMI/PiKVM and physical input confirmation, then Vu8S.
 - Bounded feature matrix, imports/exports and offline request observation. The ONLINE indicator and Firefox first-run page show this run was not air-gapped.
 - Production session supervisor must close the entire browser/session, not merely its app tab; persistence, network and recovery gates remain open.
+
+## Production runtime assessment started — 2026-10-27
+
+P11/P15/P16 remain open. This assessment preserves the stock application and running Ubuntu baseline; no packages, boot files, network policy or launcher settings were changed.
+
+### Current-session measurements
+
+Read-only SSH inventory used `firefox --version`, `apt-cache policy cog libwpewebkit-1.0-3 cage weston firefox chromium-browser`, `free -m`, `/proc/swaps`, and `systemctl show` for the three development services.
+
+Six samples over 10.29 seconds, spaced approximately two seconds apart, read `/proc/meminfo`, `/proc/loadavg` and each service's `MemoryCurrent`:
+
+| Measurement | Observed |
+|---|---|
+| Installed Firefox | 136.0 |
+| Board RAM | 1965 MiB |
+| Available system RAM | 1,270,380–1,271,128 KiB (about 1241 MiB) |
+| Browser service memory | 550,428,672–550,457,344 bytes (about 525 MiB) |
+| Xorg service memory | 19,050,496 bytes (about 18.2 MiB) |
+| Openbox service memory | 5,951,488 bytes (about 5.7 MiB) |
+| Swap | None configured; zero used |
+| One-minute system load | 0.02–0.03 |
+
+These are existing-session observations with no injected workload, not fresh-launch timing or peak memory. Service cgroup memory is not PSS and can include charged cache. System load is not browser CPU utilization; `CPUUsageNSec` was unavailable. Do not infer workload headroom or production acceptance from this sample.
+
+### Candidate decision
+
+- Keep Firefox/Xorg as the working compatibility control, not an approved production version.
+- Do not install the configured Focal Cog 0.4.0 / WPE 2.28.1 packages as a representative production comparison. No Cage candidate appeared in the configured indexes. The Chromium 85-era package version is not proof of the actual engine delivered by its packaging.
+- The preserved M1S Buildroot package recipes specify Cog 0.18.5 (MIT), Cage 0.3.0 (MIT) and WPE WebKit 2.50.5 (LGPL-2.1+, BSD-2-Clause). They provide a packaging reference, not a security-approved source lock or an ODROID runtime result. WPE's recipe conditionally enables the bubblewrap sandbox; that setting and effective runtime confinement must be checked, not assumed.
+- Do not adopt the preserved WPE version unchanged: upstream [WSA-2026-0006](https://wpewebkit.org/security/WSA-2026-0006.html) lists affected versions before 2.54.0. Resolve a currently patched release and its dependencies before the production candidate build; audit the full dependency/license set. Offline operation does not remove risks from imported data.
+
+Next comparison is a separate arm64 userspace on the existing vendor kernel, with no firmware or OS replacement. Prove Cage/WPE display and input compatibility before switching the visible session; keep the stock launcher as rollback. A chroot alone is not a security sandbox.
+
+### Bounded comparison contract
+
+Use identical, unchanged v1.0.0 HTML and public inputs for each candidate. Before optimization, use provisional engineering targets: visible interactive startup within 15 seconds, at least 384 MiB system memory available during the bounded workloads, no swap or OOM, and no UI freeze longer than two seconds during ordinary interaction. Record failures rather than weakening these targets to match a candidate.
+
+Measure three fresh-profile launches; settled idle; the published BIP84 derivation and QR path; a bounded worker-backed workflow; public-file import/export; and End Session. Record startup-to-interactive time separately from process launch, sampled/peak service memory, CPU deltas, minimum available RAM and any pressure/OOM events. End Session must terminate the whole appliance session rather than expose a browser tab.
+
+For P16, isolate only the candidate's network namespace while retaining board SSH. Observe attempted network operations, not just successful packets or `navigator.onLine`. Exercise local-file WASM, workers and downloads disconnected. Do not replace file:// with a local server unless a measured requirement makes it necessary.
+
+### Isolated candidate smoke — 2026-10-27
+
+Created a separate Debian sid arm64 userspace at `/var/tmp/rockos-runtime-candidate`; host Ubuntu packages, kernel, boot configuration and stock launcher were not replaced. Installed candidate versions reported Cog 0.18.5, WPE WebKit 2.54.2 and Cage 0.3.1. Bootstrap needed a D-Bus provider (`dbus-x11`); local-file support also required `shared-mime-info`. These are exploratory packages, not a reproducible production lock.
+
+The transient candidate unit ran unprivileged with `PrivateNetwork=yes`, RAM session directories, and Cage nested on the existing Xorg display using its pixman renderer. Observed candidate namespace: loopback only, no routes. This proves network isolation for this run, not absence of attempted network operations or a complete sandbox audit.
+
+- Cog's legacy Wayland path remained black even for a small local HTML/JavaScript probe whose load completed. Nested GLES2 failed with “no DRM FD available”; Xorg reported no DRI3. This does not establish that direct DRM/GPU rendering is unsupported.
+- The packaged WPE `MiniBrowser`, using the current WPEPlatform Wayland API instead of `--use-legacy-api`, rendered the probe and then the unchanged EntropyLab v1.0.0. Upstream distinguishes this API from legacy Cog: [WPE FAQ](https://wpewebkit.org/about/faq.html).
+- Candidate-visible HTML and the stock runtime file both hashed to `bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`.
+- Captured the real 1024×600 Xorg surface. Injected pointer and keyboard input advanced the warning, entered its requested digit and dismissed it. This is not physical-touch acceptance or cryptographic/workflow verification.
+- Observed candidate cgroup memory was 301,953,024–305,967,104 bytes (about 288–292 MiB), including nested Cage. One system sample had 957 MiB available and no swap. Firefox remained running underneath; different session/workload states prevent treating these observations as a controlled memory comparison.
+- Startup was visibly delayed. No reliable startup-to-interactive timing or three-launch measurement was obtained; the 15-second target is not accepted.
+
+Stopped `rockos-runtime-candidate` after the smoke. The underlying Firefox surface returned; `rockos-dev status` confirmed all three stock services running and installed/runtime HTML hashes matching the release pin. The isolated userspace remains available for investigation; it is not enabled at boot.
+
+Operator subsequently confirmed that HDMI and physical touch are working in the restored stock Firefox session. This accepts the display/input rollback only; physical-touch acceptance of the stopped WPE candidate remains open.
+
+Decision: retain Firefox as the working control and investigate current WPEPlatform rather than committing production to legacy Cog. MiniBrowser is a diagnostic launcher, not the appliance supervisor. P11/P15/P16 remain open: direct-display rendering, startup timing, derivation/QR/worker/import/export workloads, actual network-attempt observation, session teardown and full confinement still need acceptance.
