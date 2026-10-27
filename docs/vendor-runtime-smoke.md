@@ -185,3 +185,13 @@ Used `dpkg-query`, `systemctl show`, `/proc/modules`, `/boot/config-$(uname -r)`
 | linux-firmware | Version 1.187.39; 2697 file paths under /lib/firmware, summed apparent size 952,588,810 bytes; not all radio firmware and not a unique-block disk-use measurement |
 
 Production direction: exclude ModemManager and unused radio/discovery userspace; build without Bluetooth/WLAN/rfkill support where dependencies permit; include only firmware required by verified display/storage/input hardware. Do not delete the entire firmware package blindly: non-radio consumers must be checked. Absence of currently attached radios is not enforcement against later USB adapters. Preserve USB HID touch/keyboard support and browser sandbox prerequisites. No packages, drivers or services were removed from the development baseline during this inventory; P42/P44 remain implementation and hardware-verification gates.
+
+### Direct touchscreen routing investigation — 2026-10-27
+
+The mapping message above is not proof of failed touch. Cage v0.3.1's [`map_input_device_to_output`](https://github.com/cage-kiosk/cage/blob/v0.3.1/seat.c) logs it at INFO when the device has no explicit output name; `handle_new_touch` still attaches that device to the cursor. Live udev classified the WS170120 as `ID_INPUT_TOUCHSCREEN=1`, with no explicit output assignment. The installed wlroots version was 0.20.2-1.
+
+Ran another bounded direct DRM session with a 180-second rollback timer. Read actual device ABS/MT ranges (X 0–1024, Y 0–600, five slots), then injected two synthetic contact/release sequences through the WS170120 evdev node. The first contact opened the application warning; a second at the visible “I Understand” button advanced to the numeric acknowledgement screen. Active KMS framebuffer captures verified both transitions. No udev mapping override, compositor patch or application change was needed.
+
+This verifies synthetic touch routing through the actual device's kernel/libinput/Cage/WPE path and the tested screen target. It does not verify physical sensor delivery, edge accuracy, scrolling, multitouch or completion of the acknowledgement. Physical finger acceptance remains open, but the INFO message alone is not a runtime blocker.
+
+Stopped the candidate and seatd, restarted Firefox with all three services running and matching installed/runtime hashes, cancelled the timer, and removed the raw framebuffer. No persistent input settings changed.
