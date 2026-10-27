@@ -195,3 +195,19 @@ Ran another bounded direct DRM session with a 180-second rollback timer. Read ac
 This verifies synthetic touch routing through the actual device's kernel/libinput/Cage/WPE path and the tested screen target. It does not verify physical sensor delivery, edge accuracy, scrolling, multitouch or completion of the acknowledgement. Physical finger acceptance remains open, but the INFO message alone is not a runtime blocker.
 
 Stopped the candidate and seatd, restarted Firefox with all three services running and matching installed/runtime hashes, cancelled the timer, and removed the raw framebuffer. No persistent input settings changed.
+
+### Three fresh-session startup checkpoints — 2026-10-27
+
+A bounded systemd measurement job stopped Firefox, started the isolated seat broker, and launched/stopped three direct WPE sessions sequentially. Each launch recreated the RAM runtime directory/private profile. Captures were scheduled against `time.monotonic()` immediately before invoking `systemd-run`: at 15 and 60 seconds, read the active KMS scanout and candidate cgroup memory. No reboot or page-cache flush occurred, so these are fresh-session tests, not cold-boot measurements.
+
+| Trial | 15-second surface | 60-second surface | 60-second MemoryCurrent |
+|---|---|---|---|
+| 1 | Black | Experimental-software warning rendered | 299,286,528 bytes |
+| 2 | White/blank | Experimental-software warning rendered | 299,847,680 bytes |
+| 3 | Black | Experimental-software warning rendered | 298,573,824 bytes |
+
+Scheduled observations began at 15.015 seconds in all trials and 60.039–60.045 seconds at the later checkpoints; framebuffer acquisition adds overhead. All six service-state samples were active. The 15-second visible-interactive startup requirement **fails for this configuration in all three trials**. Rendering at 60 seconds is not an exact ready time or proof that all workflows are interactive. No peak-memory/CPU or workload-acceptance claim follows from these point samples. Do not lower the target to accept this runtime.
+
+Live `/proc` inspection during the experiment found Cage, MiniBrowser, WPENetworkProcess and WPEWebProcess running as UID 1000 with NoNewPrivs=1 and network namespaces distinct from the host. WPEWebProcess had a nested PID namespace and Seccomp=2; Cage, MiniBrowser and WPENetworkProcess reported Seccomp=0. Bubblewrap processes were present. This is evidence of some effective confinement, not a complete sandbox audit; in particular, do not claim every browser process has a seccomp filter.
+
+The measurement job completed successfully and restored Firefox in its `finally` cleanup. All three stock services and both application hashes passed `rockos-dev status`. Cancelled the fallback rollback timer after completion. Candidate startup performance remains a production selection blocker; investigate the cause before adopting or optimizing this stack. Physical-touch acceptance remains independent.
