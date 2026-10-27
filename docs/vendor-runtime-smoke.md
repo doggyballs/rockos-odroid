@@ -156,3 +156,32 @@ Stopped `rockos-runtime-candidate` after the smoke. The underlying Firefox surfa
 Operator subsequently confirmed that HDMI and physical touch are working in the restored stock Firefox session. This accepts the display/input rollback only; physical-touch acceptance of the stopped WPE candidate remains open.
 
 Decision: retain Firefox as the working control and investigate current WPEPlatform rather than committing production to legacy Cog. MiniBrowser is a diagnostic launcher, not the appliance supervisor. P11/P15/P16 remain open: direct-display rendering, startup timing, derivation/QR/worker/import/export workloads, actual network-attempt observation, session teardown and full confinement still need acceptance.
+
+### Direct DRM/KMS smoke and radio inventory — 2026-10-27
+
+Stopped the development session temporarily and ran the same WPEPlatform MiniBrowser through Cage directly on `rockchip-drm`, with `WLR_BACKENDS=drm,libinput`, `WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd` and `WPE_PLATFORM=wayland`. A separate root seatd 0.9.3 process brokered devices to the unprivileged candidate. A 180-second systemd rollback timer was armed before stopping Firefox. Manual restoration completed before expiry; automatic timer execution was not tested.
+
+The initial direct launch failed because libinput found no devices inside the candidate filesystem. Providing a read-only bind of host `/run/udev` supplied device classification metadata; the subsequent launch remained active. No “ignore missing input” override was used. Cage detected WaveShare WS170120 but reported that it could not map it to an output device. Actual direct-session touch mapping remains unaccepted.
+
+Cage selected HDMI-A-1 at 1024×600, approximately 59.852 Hz. A root diagnostic used `drmModeGetFB` and `DRM_IOCTL_MODE_MAP_DUMB` to read the active scanout buffer identified by `/sys/kernel/debug/dri/0/state`. The captured 1024×600 framebuffer visibly rendered the unchanged EntropyLab landing page, without Xorg/Openbox or a nested window. This proves direct KMS rendering, not physical finger input, GPU acceleration or the full application matrix. Earlier capture was black; startup-to-interactive timing remains unmeasured and the 15-second target is not accepted. Nonfatal missing-Xwayland, cursor-theme, accessibility-bus and DRM-lease messages remain in this exploratory configuration.
+
+One settled candidate cgroup sample was 325,640,192 bytes (about 311 MiB); system available memory was 1499 MiB and swap was absent. This is not peak/PSS measurement or a controlled Firefox comparison. The direct session retained private networking and read-only system protection, but exposed devices through the seat broker and host device tree; device-access confinement needs a production-specific audit.
+
+After the smoke, stopped candidate and seatd, restarted `rockos-dev`, checked all three development services and the pinned installed/runtime HTML hashes, and captured the restored Firefox warning screen. Cancelled the rollback timer and removed the temporary raw framebuffer. No boot files, kernel, host packages or persistent launcher settings changed.
+
+#### Read-only wireless inventory
+
+Used `dpkg-query`, `systemctl show`, `/proc/modules`, `/boot/config-$(uname -r)`, sysfs radio classes and installed module/firmware file counts on the running vendor Ubuntu baseline:
+
+| Surface | Observed |
+|---|---|
+| Radio enumeration | No entries in ieee80211, bluetooth or rfkill sysfs classes; network interfaces were lo and eth0 |
+| Radio modules | No matching wireless/Bluetooth/rfkill modules in the loaded-module inventory |
+| ModemManager | Installed 1.18.6-1~ubuntu20.04.1; enabled and active |
+| Bluetooth, wpa_supplicant, NetworkManager, avahi-daemon services | Not found/inactive |
+| Avahi | Client/common libraries installed; this does not imply a running discovery daemon |
+| Kernel options | BT, CFG80211, MAC80211 and RFKILL modular; WIRELESS/WLAN and Broadcom/Realtek WLAN vendor options enabled |
+| Installed optional module trees | Bluetooth protocol: 5 files; wireless core: 1; mac80211: 1; wireless drivers: 31; Bluetooth drivers: 14 |
+| linux-firmware | Version 1.187.39; 2697 file paths under /lib/firmware, summed apparent size 952,588,810 bytes; not all radio firmware and not a unique-block disk-use measurement |
+
+Production direction: exclude ModemManager and unused radio/discovery userspace; build without Bluetooth/WLAN/rfkill support where dependencies permit; include only firmware required by verified display/storage/input hardware. Do not delete the entire firmware package blindly: non-radio consumers must be checked. Absence of currently attached radios is not enforcement against later USB adapters. Preserve USB HID touch/keyboard support and browser sandbox prerequisites. No packages, drivers or services were removed from the development baseline during this inventory; P42/P44 remain implementation and hardware-verification gates.
