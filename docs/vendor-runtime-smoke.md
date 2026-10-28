@@ -247,3 +247,43 @@ The experiment explicitly uses `WLR_RENDERER=pixman` and `LIBGL_ALWAYS_SOFTWARE=
 Repeated the same bounded experiment with only `GALLIUM_DRIVER=softpipe` added to the candidate environment. At 5 seconds the frame was white; at 15 seconds the application was visible but the acknowledgement modal had not appeared; at 30/45/60 seconds the modal was visible. The compositor thread still consumed 10.26/25.26/40.25/47.27 cumulative CPU seconds at 15/30/45/60 seconds respectively. This run did not meet the complete 15-second warning/readiness target and did not eliminate sustained compositor CPU work. It does not establish that LLVM shader compilation alone caused the original delay. Renderer identity was not independently queried, so this is evidence for the environment-selected experiment, not a verified renderer benchmark.
 
 The 15-second frame transiently displayed the application's ONLINE label despite the launch retaining `PrivateNetwork=yes`; that label is not network-reachability evidence. Actual attempted-network observation remains pending. No persistent rasterizer selection was adopted. Both profile jobs completed successfully and restored Firefox; stock service/hash checks passed, fallback timers were cancelled and temporary frames/results were removed. Retain the working baseline and continue with function-level compositor/graphics investigation rather than weakening the startup target or modifying upstream HTML.
+
+### Native compositor stack sampling — 2026-10-28
+
+Installed GDB 18.1 in the isolated Debian candidate root only. Bounded debugger services used a private network namespace and a 12-second runtime cap, with independent Firefox rollback. Initial attempts failed host-side executable lookup or could not resolve sandboxed library paths; launching through `/bin/sh` inside the candidate and setting a local GDB sysroot resolved shared-library stacks. GDB still warned about differing PID namespaces and initial target-path lookups, so these samples are not a complete thread/source-level audit.
+
+At the 20-second checkpoint, a compositor-named thread was executing:
+
+```
+llvm::ScheduleDAGSDNodes::EmitSchedule
+llvm::SelectionDAGISel::CodeGenAndEmitDAG
+llvm::SelectionDAGISel::SelectAllBasicBlocks
+llvm::SelectionDAGISel::runOnMachineFunction
+llvm::MCJIT::emitObject
+llvm::MCJIT::generateCodeForModule
+llvm::MCJIT::finalizeObject
+LLVMGetPointerToGlobal
+libgallium-26.2.5-1.so
+```
+
+This directly observes Mesa/LLVM compilation during delayed startup. Other sampled compositor-named threads were waiting in libc/Gallium. Debugger attachment perturbs execution; this run is not startup timing acceptance. All bounded jobs restored Firefox and passed stock service/hash checks.
+
+The installed MiniBrowser advertises `AcceleratedCompositing` and `HardwareAcceleration` feature switches. A fresh trial disabling only `AcceleratedCompositing` still showed blank frames at 5/15 seconds, page content at 30 seconds and the warning at 45/60 seconds; 60-second web-process CPU was 36.09 seconds. Matching 2.54.2 source inspection explains why this is not a complete GL bypass: `AcceleratedSurface::usesGL()` is true for composited rendering **or** enabled hardware acceleration. Testing the fully software/shared-memory path separately; no permanent settings adopted.
+
+### CPU rendering and disconnected workflows — 2026-10-28
+
+Disabling both features with `--features=-AcceleratedCompositing,-HardwareAcceleration` removed the observed slow GL startup path without modifying the pinned HTML or disabling the browser sandbox. In the first trial, the warning was visible at the 5-second checkpoint; at 60 seconds, cgroup memory was 154,513,408 bytes and cumulative web-process CPU was 8.18 seconds. The warning's background blur was absent: physical visual acceptance must explicitly cover this rendering difference.
+
+Three further fresh sessions each displayed application content at 5 seconds, the warning at 15 seconds, and the numeric acknowledgement after synthetic touchscreen input at 16 seconds. These are scheduled observations, not exact ready times, cold boots, physical-touch acceptance or peak-memory measurements. No persistent runtime selection was installed.
+
+A separate native session retained private networking and traced network syscalls from launch through public workflows. It exercised unchanged `file://` HTML:
+
+- The public twelve-word `abandon`/`about` fixture derived the expected BIP84 first receive address and displayed its QR. QR decoding was not independently verified.
+- Recovery-sheet export downloaded 10,814 bytes with fingerprint `73c5da0a` and private material explicitly omitted.
+- Watch-only wallet export downloaded `entropylab-73c5da0a-watch-only-wallet.dat` (12,288 bytes). Read-only SQLite `PRAGMA integrity_check` returned `ok`; the `main(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL)` table existed. This does not establish Bitcoin Core import acceptance.
+- A single-worker derivation grind over account 0 only, prefix `bc1qc`, completed one candidate with one match at `m/84'/0'/0'/0/0`, showing the public BIP84 address beginning `bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu`. This exercises a worker-backed function, not sustained-load performance.
+- Fast synthetic typing could lag behind delivery; acceptance used settled visible field values, not sent-event counts.
+
+Across 143 trace files, the syscall audit counted 29 sockets, 16 connects, 30 sendto calls and substantial sendmsg/recvmsg traffic, but no `AF_INET`/`AF_INET6` entries. This is observation of this bounded session, not a guarantee about every feature or future runtime. Browser/compositor and web-process network namespace identities differed. Import/file-chooser acceptance, the broader application matrix and complete production confinement remain open.
+
+Selecting the application's End Session action closed MiniBrowser, its browser subprocesses and Cage. The candidate service subsequently reported `inactive/dead`, `Result=success`; `/run/rockos-runtime-test` was absent, including downloaded public fixtures and traces. This verifies transient-directory cleanup, not secure RAM erasure. Stopped the temporary input injector and seat broker, restored all three Firefox development services, verified installed/runtime application hashes and cancelled the rollback timer. No boot, kernel, network-access or persistent launcher changes were made.
