@@ -227,3 +227,23 @@ Repeated a fresh direct WPE launch with fixed framebuffer/KMS observations and a
 WPE's blank frame was being scanned out by an active display controller; the early contact did not immediately reveal the application. The 15-second failure is therefore not explained by the tested Firefox DPMS behavior. The exact application/rendering bottleneck remains unresolved. Memory accounting was higher than in the previous boot's runs; cgroup samples include charged cache and are not comparable PSS or proof of a leak.
 
 The bounded job completed successfully, stopped candidate/seatd and restored Firefox. Verified all three stock services and installed/runtime hashes, cancelled the rollback timer and removed the temporary framebuffer/results files. No kernel, package, network or persistent launcher/input changes.
+
+### Startup CPU localization — 2026-10-28
+
+Ran another bounded fresh direct session with `/proc` process/thread CPU and wait-state samples at 5/15/30/45/60 seconds, plus active framebuffer captures. No application instrumentation or input was injected. Frames were black at 5/15 seconds, showed the application without the modal at 30 seconds, and showed the warning modal at 45/60 seconds. These are observation bounds, not exact readiness times or interaction acceptance.
+
+| Checkpoint | Web-process cumulative CPU seconds | Web main-thread CPU seconds | Compositor-thread CPU seconds |
+|---|---|---|---|
+| 5 | 4.40 | 3.77 | 0.33 |
+| 15 | 20.11 | 8.36 | 9.86 |
+| 30 | 35.47 | 8.47 | 24.72 |
+| 45 | 52.04 | 8.53 | 39.26 |
+| 60 | 54.38 | 8.60 | 39.62 |
+
+The compositor thread (kernel name truncated to `eadedCompositor`) was runnable at 15/30/45 seconds; the main thread was in `do_sys_poll` at those samples. Cage consumed only 0.15 cumulative CPU seconds by 60 seconds. This localizes most measured late-startup CPU work inside WPE's compositor, not Cage or sustained main-thread JavaScript execution. It is not yet a function-level profile.
+
+The experiment explicitly uses `WLR_RENDERER=pixman` and `LIBGL_ALWAYS_SOFTWARE=1`. Web-process threads named `llvmpipe-*` were observed. Native kernel inventory shows `CONFIG_DRM_PANFROST` disabled, a vendor `/dev/mali0`, and `renderD128` bound to `rockchip-drm`, not a Panfrost GPU driver. Hardware acceleration in this separate Mesa userspace is therefore not established; merely removing the software override is not proof of GPU operation. No kernel or graphics-library replacement was made. The job restored stock services and matching application hashes.
+
+Repeated the same bounded experiment with only `GALLIUM_DRIVER=softpipe` added to the candidate environment. At 5 seconds the frame was white; at 15 seconds the application was visible but the acknowledgement modal had not appeared; at 30/45/60 seconds the modal was visible. The compositor thread still consumed 10.26/25.26/40.25/47.27 cumulative CPU seconds at 15/30/45/60 seconds respectively. This run did not meet the complete 15-second warning/readiness target and did not eliminate sustained compositor CPU work. It does not establish that LLVM shader compilation alone caused the original delay. Renderer identity was not independently queried, so this is evidence for the environment-selected experiment, not a verified renderer benchmark.
+
+The 15-second frame transiently displayed the application's ONLINE label despite the launch retaining `PrivateNetwork=yes`; that label is not network-reachability evidence. Actual attempted-network observation remains pending. No persistent rasterizer selection was adopted. Both profile jobs completed successfully and restored Firefox; stock service/hash checks passed, fallback timers were cancelled and temporary frames/results were removed. Retain the working baseline and continue with function-level compositor/graphics investigation rather than weakening the startup target or modifying upstream HTML.
