@@ -211,3 +211,19 @@ Scheduled observations began at 15.015 seconds in all trials and 60.039–60.045
 Live `/proc` inspection during the experiment found Cage, MiniBrowser, WPENetworkProcess and WPEWebProcess running as UID 1000 with NoNewPrivs=1 and network namespaces distinct from the host. WPEWebProcess had a nested PID namespace and Seccomp=2; Cage, MiniBrowser and WPENetworkProcess reported Seccomp=0. Bubblewrap processes were present. This is evidence of some effective confinement, not a complete sandbox audit; in particular, do not claim every browser process has a seccomp filter.
 
 The measurement job completed successfully and restored Firefox in its `finally` cleanup. All three stock services and both application hashes passed `rockos-dev status`. Cancelled the fallback rollback timer after completion. Candidate startup performance remains a production selection blocker; investigate the cause before adopting or optimizing this stack. Physical-touch acceptance remains independent.
+
+### Display wake versus WPE startup — 2026-10-28
+
+After a new eMMC boot, started the manual stock launcher and captured the visible Firefox warning screen. Direct Xlib/Xext queries returned screen-saver timeout/interval 600 seconds, DPMS enabled with standby/suspend/off timeouts all 600 seconds, and initial DPMS level 0 (on). Forced DPMS level 3 (off), verified that state, then sent a synthetic contact through the WS170120 event device. DPMS returned to level 0 and the warning screen remained rendered. This reproduces a wake-on-touch mechanism consistent with the operator's pre-shutdown observation; it cannot retroactively establish the exact cause of that observation. No persistent display policy was changed.
+
+Repeated a fresh direct WPE launch with fixed framebuffer/KMS observations and a synthetic contact immediately after the 15-second capture:
+
+| Checkpoint | Surface | KMS enable/active | MemoryCurrent |
+|---|---|---|---|
+| 15.015 seconds, before contact | White/blank | 1 / 1 | 510,750,720 bytes |
+| 16.001 seconds, after contact | White/blank | 1 / 1 | 515,162,112 bytes |
+| 60.035 seconds | Application warning rendered | 1 / 1 | 569,778,176 bytes |
+
+WPE's blank frame was being scanned out by an active display controller; the early contact did not immediately reveal the application. The 15-second failure is therefore not explained by the tested Firefox DPMS behavior. The exact application/rendering bottleneck remains unresolved. Memory accounting was higher than in the previous boot's runs; cgroup samples include charged cache and are not comparable PSS or proof of a leak.
+
+The bounded job completed successfully, stopped candidate/seatd and restored Firefox. Verified all three stock services and installed/runtime hashes, cancelled the rollback timer and removed the temporary framebuffer/results files. No kernel, package, network or persistent launcher/input changes.
