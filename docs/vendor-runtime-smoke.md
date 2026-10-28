@@ -313,3 +313,15 @@ Native smoke evidence:
 - A separate UID-1000 smoke process using the same systemd address-family filter successfully created AF_UNIX/AF_NETLINK sockets; AF_INET, AF_INET6 and AF_PACKET socket creation failed with errno 97. This tests the filter on the board, not syscall injection into the browser. An initial attempt to run this Python probe inside the candidate failed because that root does not contain Python; no packages were installed to work around it.
 
 Stopped the synthetic keyboard helper and removed its socket/capture. Left the corrected WPE session at an empty acknowledgement field for physical USB unplug/replug verification, with the existing Firefox rollback timer active. Actual USB reconnection remains operator acceptance; uinput proves compositor hotplug delivery but not the USB transport. No persistent production launcher or boot setting changed. This repair does not close broader confinement, import or application-workflow gates.
+
+Operator subsequently confirmed the physical USB hotplug test passed in the corrected session. Keyboard reconnection no longer required restarting WPE. This closes that physical hotplug check, not broader production confinement or runtime selection.
+
+### Native file chooser acceptance failure — 2026-10-28
+
+Restarted the corrected isolated WPE candidate for a clean session, completed the acknowledgement with synthetic public input, and opened PSBT Inspector. Activating `Upload .psbt File` by touch and then keyboard Enter left the same form visible; no chooser appeared and no file was imported. This is a failed file-import acceptance check, not a successful import through the text-entry fallback.
+
+Matching WPE 2.54.2 source explains the result: `Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp:49-52` implements `webkitWebViewRunFileChooser` by returning `FALSE`; the MiniBrowser WPE sources contain no `run-file-chooser` handler. The shared GLib API documentation's default GTK dialog description does not establish WPE behavior. The same WPE file also returns `FALSE` for the default script-dialog handler; application dialog compatibility needs a separate runtime check, not an assumption based on the rendered HTML acknowledgement.
+
+Runtime-selection tradeoff: retain WPE and maintain a RockOS browser-shell chooser via the WebKit request API, or compare a fuller browser runtime with built-in file dialogs before committing to the shell. Neither option permits modifying the pinned EntropyLab artifact, silently dropping imports, arbitrary filesystem exposure or bypassing sandboxing. Existing performance and physical-input passes do not close this gap.
+
+Stopped the candidate, seat broker and synthetic input helper; removed the helper socket/capture and cancelled the rollback timer after restoring Firefox. All three development services were running and installed/runtime hashes matched the pin. No persistent runtime or boot changes.
