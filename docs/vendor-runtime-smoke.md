@@ -365,3 +365,26 @@ Chromium fork End Session closed the browser/compositor: candidate service repor
 Remaining acceptance matrix: release signing/verification and nonce analysis, journal encryption/import/export, vault controls, complete format/error/cancellation coverage for file transfer, specialized entropy keyboards and broader derivation modes need native checks beyond the bounded runs above. Fork physical review must cover numeric acknowledgement (incorrect/correct/delete), full text/case/space/newline, derivation-path and decimal editing, specialized-keyboard exclusions, modal scrolling, dynamic multisig/editor fields, and End Session. Existing workstation tests or source inventory do not substitute for these board checks. Do not choose a production runtime from this assessment alone.
 
 Fork attribution limitation: the tested retained HTML still stamps footer commit `39f6ec030f38e347403bdf480c0c45e9b811167a`, while the branch ledger names tip `3a44235`. Its observed SHA-256 is the `f47cf4be…` digest above, not the older documented `9050a36c…` artifact. The measured modal reservation is present in these bytes, but no reproducible tip-to-artifact rebuild was performed in this assessment. Treat acceptance as hash-specific, not proof that a clean build of the branch tip has identical bytes.
+
+### Matched resource comparison and touch-event isolation — 2026-10-28
+
+Compared WPE 2.54.2 and Chromium 156.0.8078.47 in sequential fresh candidate sessions on the same board, Cage/seatd, software rendering, sandbox and unchanged release HTML. Both decoded the same public PSBT and edited its 40,000-sat output to 39,000 sats. Measurements cover the candidate service cgroup (including its compositor), not whole-system memory or browser executable size. The seat broker and synthetic-input helper are outside that group. No swap devices were listed.
+
+| Checkpoint | WPE | Chromium |
+| --- | ---: | ---: |
+| Settled warning memory | 170.6 MiB | 220.5 MiB |
+| After transaction edit memory | 178.5 MiB | 243.7 MiB |
+| Session memory high-water mark | 185.8 MiB | 287.4 MiB |
+| PSBT-entry/decode observation window CPU | 10.81 CPU seconds / 21.00 wall seconds | 16.37 CPU seconds / 19.05 wall seconds |
+| Post-edit idle CPU, one-core equivalent | 0.44% over 33.27 seconds | 1.08% over 31.65 seconds |
+| Memory-controller failure count | 0 | 0 |
+
+WPE used about 65 MiB less memory after editing and its session high-water mark was about 102 MiB lower. CPU windows include synthetic typing, UI interaction, captures and remote-command delays; they are not isolated decoder timings or equal-duration throughput benchmarks. One small-transaction session per runtime does not establish sustained CPU, large-import/worker/signing peaks, thermal behavior or long-session growth. The earlier approximately 147-MiB WPE warning sample is not substituted for this run's 171-MiB sample.
+
+A separate local diagnostic HTML (no EntropyLab code) logged touch/pointer/mouse/click events for three buttons: normal, cancelled `pointerdown`, and cancelled `mousedown`. Identical native synthetic touchscreen taps produced click counts **1/0/1 in WPE** versus **1/1/1 in Chromium**. In WPE the cancelled-pointer button received touch pointerdown/up and touchstart/end but no click; both other buttons worked. This isolates the fork failure to cancelled-pointerdown click delivery, not missing touchscreen input or failed keyboard initialization. The fork's `src/js/general-osk.js:148-155` cancels pointerdown to retain focus and activates keys via click, matching the failing diagnostic.
+
+[Playwright issue 43569](https://github.com/microsoft/playwright/issues/43569) independently reports the same event sequence in its WebKit integration. Its comments explicitly limit the result to that integration; it is corroboration, not proof that all Safari/WebKit platforms share the failure or that a released WPE fix exists. [WPE/GTK issue 311544](https://bugs.webkit.org/show_bug.cgi?id=311544) concerns suppression of compatibility mouse events, not verified restoration of click. No patched engine or newer packaged WPE was tested.
+
+Decision: retain WPE's measured resource advantage as meaningful, but do not select it on memory alone. An unchanged-fork WPE route now needs a verified runtime-level touch correction in addition to file selection and query-preserving launch. Injected JavaScript click fallbacks would change application execution and trusted-input semantics; do not use them. Chromium avoids those observed blockers but still needs the remaining functional and physical acceptance matrix above. Keep Firefox as the working baseline; neither candidate is selected for production.
+
+Restoration: stopped the candidate, seat broker and synthetic-input helper, restarted Firefox and verified the three development services plus installed/runtime hashes against the release pin. The stock warning was visibly restored on HDMI. Cancelled the rollback timer after restoration; removed diagnostic HTML from host/candidate, input socket and capture; candidate runtime directory was absent. No permanent launcher, application, kernel or boot changes.
