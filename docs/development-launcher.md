@@ -2,6 +2,8 @@
 
 For the current vendor Ubuntu ODROID development board, HDMI only. This is not the production kiosk, an offline-enforcement tool, or the future version-selection installer. EntropyLab bytes are unchanged. Firefox profile preferences suppress first-run welcome pages without modifying the application.
 
+Firefox runs with `MOZ_USE_XINPUT2=1` on Xorg so touchscreen drags use native touch scrolling rather than mouse-drag text selection. This is launcher configuration, not an EntropyLab modification. After changing it, stop/start the development session; that discards temporary session state.
+
 ## On the installed board
 
 After reboot, log in as odroid at the console or over SSH, then run:

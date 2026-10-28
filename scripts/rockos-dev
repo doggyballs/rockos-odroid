@@ -131,8 +131,10 @@ def start(user):
                   '--setenv=TMPDIR=' + str(RUN / 'tmp'),
                   '--setenv=XDG_RUNTIME_DIR=' + str(RUN / 'xdg')]
         command(['systemd-run', '--unit=rockos-dev-wm'] + common + ['/usr/bin/openbox'])
+        # X11 touch must reach Firefox as XI2 events, not mouse-drag emulation.
         command(['systemd-run', '--unit=rockos-dev-browser'] + common +
-                ['/usr/bin/firefox', '--no-remote', '--profile', str(RUN / 'profile'),
+                ['--setenv=MOZ_USE_XINPUT2=1',
+                 '/usr/bin/firefox', '--no-remote', '--profile', str(RUN / 'profile'),
                  '--kiosk', 'file://' + str(RUN / 'entropylab.html')])
         time.sleep(2)
         if not all(active(unit) for unit in UNITS):
