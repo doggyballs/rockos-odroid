@@ -293,3 +293,23 @@ Started a separate physical-review session afterward, with the same two feature 
 Operator physical acceptance: all four requested checks passed in the CPU-rendered WPE session: finger activation of the warning, numeric acknowledgement using an external keyboard and touch confirmation, finger scrolling and tapping tabs/fields/dropdowns, and warning readability without background blur. Operator described the session as “Very responsive overall.” This accepts those physical interaction/visual checks, not measured latency or the complete production runtime.
 
 USB keyboard hotplug remains a known failure: the operator plugged in a Logitech USB keyboard after launch but received no input. Linux enumerated it as event3/event4/event5. After restarting the candidate with the keyboard attached, Cage and seatd had those devices open and the numeric acknowledgement field visibly contained the entered digit. Restart is a workaround; no hotplug root cause or permanent fix is established.
+
+### Keyboard hotplug isolation repair — 2026-10-28
+
+Compared host `udevadm monitor --udev --subsystem-match=input` with the same command entered into the candidate network namespace. Triggering a change notification for the enumerated keyboard's event3 produced an event on the host monitor but none in the candidate. The shared `/run/udev` database permits initial device enumeration; it does not deliver host netlink notifications into a private network namespace.
+
+Changed only the temporary launch arrangement:
+
+- Removed the candidate service's `PrivateNetwork=yes`, allowing Cage to receive host udev events.
+- Added `RestrictAddressFamilies=AF_UNIX AF_NETLINK` to the service. It applies to Cage and descendants; it does not expose an IP-enabled compositor.
+- Wrapped MiniBrowser (after Cage's `--`) in `/usr/bin/bwrap --unshare-user --unshare-net --die-with-parent --bind / / --dev-bind /dev /dev --proc /proc --`. These paths are inside the existing systemd candidate root. Kept `NoNewPrivileges=yes`, strict system protection, the RAM runtime directory, memory limit and both disabled acceleration features. WebKit's own sandbox remains enabled.
+
+Native smoke evidence:
+
+- WPE rendered the unchanged warning on HDMI.
+- Created a synthetic keyboard through host uinput **after** Cage started. Cage and seatd acquired its event6 descriptor without restarting. Its digit `8` appeared in the acknowledgement field and enabled confirmation.
+- Removed the keyboard; both processes released event6. Recreated it and entered `9`, visibly disabling confirmation. Cage retained the same PID throughout attachment, removal and reattachment.
+- Cage shared the host network namespace; MiniBrowser had a different namespace with no IPv4 routes; WPEWebProcess had another namespace. All three reported `NoNewPrivs=1` and `Seccomp=2`.
+- A separate UID-1000 smoke process using the same systemd address-family filter successfully created AF_UNIX/AF_NETLINK sockets; AF_INET, AF_INET6 and AF_PACKET socket creation failed with errno 97. This tests the filter on the board, not syscall injection into the browser. An initial attempt to run this Python probe inside the candidate failed because that root does not contain Python; no packages were installed to work around it.
+
+Stopped the synthetic keyboard helper and removed its socket/capture. Left the corrected WPE session at an empty acknowledgement field for physical USB unplug/replug verification, with the existing Firefox rollback timer active. Actual USB reconnection remains operator acceptance; uinput proves compositor hotplug delivery but not the USB transport. No persistent production launcher or boot setting changed. This repair does not close broader confinement, import or application-workflow gates.
