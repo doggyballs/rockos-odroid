@@ -325,3 +325,25 @@ Matching WPE 2.54.2 source explains the result: `Source/WebKit/UIProcess/API/wpe
 Runtime-selection tradeoff: retain WPE and maintain a RockOS browser-shell chooser via the WebKit request API, or compare a fuller browser runtime with built-in file dialogs before committing to the shell. Neither option permits modifying the pinned EntropyLab artifact, silently dropping imports, arbitrary filesystem exposure or bypassing sandboxing. Existing performance and physical-input passes do not close this gap.
 
 Stopped the candidate, seat broker and synthetic input helper; removed the helper socket/capture and cancelled the rollback timer after restoring Firefox. All three development services were running and installed/runtime hashes matched the pin. No persistent runtime or boot changes.
+
+### Isolated Chromium comparison — 2026-10-28
+
+Operator approved a fuller-browser comparison, not a permanent switch away from WPE. Installed Debian arm64 Chromium 156.0.8078.47-1 and its dependencies only in `/var/tmp/rockos-runtime-candidate`; vendor Ubuntu packages, boot configuration and the pinned application were not replaced. Chromium reported `156.0.8078.47`; GTK was `3.24.52-3`. These sid packages are exploratory, not a production package lock.
+
+Launched Chromium under the same Cage/seatd candidate with native Wayland, `--disable-gpu`, a fresh RAM-backed user-data directory and kiosk mode. Retained the split compositor/browser network isolation, `NoNewPrivileges`, socket-family restrictions and browser sandbox; no `--no-sandbox` flag was used. Observed Chromium processes had `NoNewPrivs: 1`, `Seccomp: 2`, separate network namespaces and empty route tables. This is boundary evidence, not a complete sandbox or network-attempt audit.
+
+On physical 1024×600 HDMI, synthetic touch opened Chromium's GTK file chooser. Selected a public 187-byte binary PSBT generated from `test/fixtures/psbt/locktime-rbf.b64` (SHA-256 `4dd0ad4f5eb5658fa2e09c5c3307a852a4ad66f132b72e7647c2f86679455440`). The unchanged application imported it and displayed one claimed 42,000-sat input, one 40,000-sat output, a 2,000-sat unverified fee and a completed BIP-174/consensus cross-check. The application correctly retained incomplete-analysis warnings; successful parsing does not authenticate previous-output claims.
+
+After import, candidate `MemoryCurrent` was 284,831,744 bytes (about 272 MiB); `/proc/swaps` listed no swap devices. This workload sample is neither idle nor peak memory and is not directly comparable to WPE's warning-screen sample. Native chooser capability is established, but physical finger acceptance, restricted transfer-media access, cancellation/error paths and the broader application matrix remain open.
+
+Three fresh-session trials captured KMS frames at 5, 15 and 60 seconds. All showed application content at 5 seconds, but the warning was absent or still transitioning in those early frames; all showed the fully rendered warning with background blur at 15 and 60 seconds. These scheduled observations are not exact readiness times, cold boots or physical-response measurements.
+
+| Trial | MemoryCurrent at 5 s | At 15 s | At 60 s |
+|---|---:|---:|---:|
+| 1 | 281,145,344 B | 266,493,952 B | 231,370,752 B |
+| 2 | 255,963,136 B | 267,137,024 B | 231,870,464 B |
+| 3 | 282,267,648 B | 267,710,464 B | 232,136,704 B |
+
+The 60-second warning samples were about 221 MiB, versus about 147 MiB in the earlier CPU-rendered WPE sample. Chromium provides a working native chooser and preserves blur, but these checkpoints show no startup advantage over the accepted CPU-rendered WPE path. WPE remains the leading candidate pending the operator's runtime-maintenance choice: implement a controlled chooser in the RockOS WPE shell, or accept Chromium's larger runtime and continue its physical/functional acceptance.
+
+The measurement harness stopped the candidate and seat broker and restored Firefox. All three development services were running and installed/runtime application hashes matched the pin. Cancelled the rollback timer after restoration; removed temporary input socket, public fixture runtime directory and measurement captures. No permanent launcher, kernel or boot changes.
