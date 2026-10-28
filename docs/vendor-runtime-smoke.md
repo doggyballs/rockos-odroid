@@ -394,3 +394,40 @@ Restoration: stopped the candidate, seat broker and synthetic-input helper, rest
 Operator reported that the restored Firefox session selected text when dragging the main content instead of scrolling; the narrow scrollbar remained usable. Live Firefox 136.0 service environment lacked `MOZ_USE_XINPUT2`. Xorg/libinput classified WaveShare WS170120 as TOUCHSCREEN (event2), so the device was not missing or misclassified.
 
 Added `--setenv=MOZ_USE_XINPUT2=1` to the Firefox invocation in `scripts/rockos-dev`, installed the launcher and restarted the development session. The running service environment confirmed the setting. Native injected touchscreen taps opened/completed the acknowledgement (public digit entered through the keyboard device). A native event2 swipe from (500,550) to (500,180), away from the scrollbar, moved the main page from its introduction to seed-length/dice settings with no visible text selection. HDMI captures verified before/after content. This proves the injected native-touch path; operator physical-finger acceptance remains pending. EntropyLab bytes and boot configuration were unchanged.
+
+### Chromium functional qualification — 2026-10-28
+
+**Not accepted for production:** native testing found contradictory nonce-reuse verdicts in the unchanged pinned v1.0.0 application. Chromium 156.0.8078.47 ran in the existing isolated Cage/seatd candidate with a RAM-backed profile and timed Firefox rollback. HTML SHA-256 remained `bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`. No application instrumentation, rebuilding or byte changes. Interactions used synthetic native input and actual HDMI captures, not physical-finger acceptance.
+
+Observed workflow results:
+
+- Native PSBT chooser cancellation returned to the application. A truncated binary containing only `70736274ff` was rejected; a subsequent valid public binary PSBT imported successfully.
+- Nonce-history upload of `{}` reported “Unsupported nonce history format or version.” A valid history exported from this session was subsequently cleared and reimported through the native chooser: “Loaded 1 nonce history record(s); 1 record(s) are now in memory.”
+- An independently signed P2WPKH PSBT using public test scalar 7 matched RFC 6979. The application correctly noted the high-r signature and possible Bitcoin Core grinding.
+- Changing that signed transaction's output from 900 to 899 sats without resigning produced “This signature does not verify against the reconstructed input digest.” History comparison reported only *possible* reuse because one signature did not verify.
+- A two-input PSBT with valid signatures using the same public key and fixed nonce produced a red **“Reused nonce detected for the same public key”** warning **and a green “No repeated ECDSA nonce r values were found for the same public key in this PSBT”** simultaneously. This contradictory security result blocks acceptance; it is not a passing reuse check. Both signatures were independently verified using embit 0.8.0 before import. [Native screenshot](nonce-reuse-20261028.png).
+- Clearing history disabled its download/clear buttons and reported that memory history was cleared, but an adjacent status still said “The current records are now in memory.” This is a separate misleading status observation, not evidence of secure erasure.
+- With public BIP39 `abandon` × 11 + `about`, native watch-only sheet and wallet.dat downloads succeeded. The 12,288-byte SQLite wallet passed `PRAGMA integrity_check`; its record types contained no private-key records. All eight external/internal descriptors had independently valid checksums and public account xpubs matching embit derivation for purposes 44/49/84/86. The sheet's four first receive addresses independently matched; the mnemonic, xprv and master private scalar were absent from that public export. This is not Bitcoin Core import acceptance.
+- Browser processes had separate network namespaces with no routes, `NoNewPrivs: 1` and seccomp filtering. These spot checks do not replace production confinement or restricted-removable-media acceptance.
+
+Reproducer for the contradictory verdict: open PSBT → Nonce Inspector, enter public scalar 7 as 64 hexadecimal digits in Session key, and import the following PSBT hex (whitespace removed). The public fixture has two 1,000-sat claimed inputs, one 1,800-sat output, key 7 and fixed nonce `1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef`. SHA-256 of its 419 binary bytes: `b3f9a1ac01e61e6475b912bb713df57c880c7e05b399ffd02503d23529db75b4`. Never use this key or fixed nonce for funds.
+
+```text
+70736274ff01007b020000000211111111111111111111111111111111111111111111111111111111111111110000000000
+fdffffff11111111111111111111111111111111111111111111111111111111111111110100000000fdffffff0108070000
+000000001600145dedfbf9ea599dd4e3ca6a80b333c472fd0b3f69000000000001011fe8030000000000001600145dedfbf9
+ea599dd4e3ca6a80b333c472fd0b3f692202025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9
+bc483045022100bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020d022009ae63591172a7db6a
+050b61556864444eab9d17e6e597e16d4c60a86db25b95010001011fe8030000000000001600145dedfbf9ea599dd4e3ca6a
+80b333c472fd0b3f692202025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc483045022100
+bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020d02200f297d9e5ca56440400935014003ec83
+b30dca079259324c42b457a957165cf3010000
+```
+
+Scope corrections: the pinned HTML's workspace navigation explicitly says “Lightning and Journal are held back” (line 3292), matching the live board navigation. Journal encryption/import/export therefore has no supported entry in this release; hidden controls were not exposed or programmatically invoked. Earlier plans overstated this as an available qualification workflow. Signature creation likewise must not be conflated with inspection of externally signed transactions. No signing claim follows from the nonce checks above.
+
+The passphrase vault is the masked BIP39 input implementation, not a standalone unlock/lock screen. On the actual Key Station surface, entered public `tesx`, backspaced and entered `t`: four masked characters yielded fingerprint `871e1865`, independently matching BIP39 with passphrase `test`. Show passphrase revealed `test`; hide followed by select-all/delete restored the empty field and base fingerprint `73c5da0a`. This verifies editing, reveal/hide and clearing behavior, not memory-forensic erasure.
+
+Restoration: application End Session closed the candidate (`inactive/dead`, `Result=success`) and `/run/rockos-runtime-test` was absent, including its generated fixtures and downloads. Stopped the seat broker/input helper, restored Firefox with `MOZ_USE_XINPUT2=1`, verified all three development services and installed/runtime HTML hashes, and visually observed the stock warning on HDMI. Cancelled the rollback timer and removed the transient input socket/capture. No persistent browser selection, application, kernel, boot or storage changes.
+
+Remaining acceptance is not closed: the contradictory security verdict needs an upstream application correction and qualification of a separately pinned artifact, not a RockOS HTML patch. This run does not cover Jade hardware transcripts, every transaction/script type, large workloads, restricted-media policy, physical touchscreen acceptance or a production confinement audit. Firefox remains the development baseline; Chromium and WPE remain unselected.
