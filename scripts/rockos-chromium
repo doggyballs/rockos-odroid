@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Manual Chromium confinement qualification on the development host; no boot activation."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+BASE = Path('/opt/rockos-dev')
+PAYLOAD = Path('/run/rockos-chromium-payload')
+STATE = Path('/run/rockos-chromium')
+SEAT = Path('/run/rockos-chromium-seat')
+UNIT = 'rockos-chromium.service'
+SEAT_UNIT = 'rockos-chromium-seat.service'
+SEAT_FILE = Path('/run/systemd/system') / SEAT_UNIT
+SEAT_HEADER = '# Managed by rockos-chromium; volatile session dependency.\n'
+ACCOUNT = 'rockos-kiosk'
+INSIDE = '/opt/rockos-session'
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def active(unit):
+    value = run(['systemctl', 'show', unit, '-p', 'ActiveState', '--value'],
+                capture_output=True, text=True).stdout.strip()
+    return value in ('active', 'activating', 'deactivating', 'reloading')
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    valid_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not valid_type or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Unsafe root-owned installation path: ' + str(path))
+
+
+def artifact():
+    # Validate parents too: an unprivileged rename must not replace the trusted pin.
+    for path in (Path('/opt'), BASE, BASE / 'releases'):
+        trusted(path, True)
+    trusted(BASE / 'release.json')
+    release = json.loads((BASE / 'release.json').read_text())
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', release['release']):
+        raise RuntimeError('Invalid release identifier')
+    digest = release['html_sha256']
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise RuntimeError('Invalid pinned digest')
+    directory = BASE / 'releases' / release['release']
+    trusted(directory, True)
+    trusted(directory / 'entropylab.html')
+    data = (directory / 'entropylab.html').read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError('INTEGRITY FAILURE: installed HTML differs from pin')
+    return digest, data
+
+
+def preflight(root):
+    digest, data = artifact()
+    account = pwd.getpwnam(ACCOUNT)
+    if account.pw_uid == 0 or account.pw_shell not in ('/usr/sbin/nologin', '/sbin/nologin'):
+        raise RuntimeError('Dedicated non-login browser account required')
+    if len(Path('/proc/swaps').read_text().splitlines()) != 1:
+        raise RuntimeError('Swap is enabled; refusing secret-bearing volatile state')
+    # RLIMIT_CORE=0 does not suppress a piped host core handler.
+    if Path('/proc/sys/kernel/core_pattern').read_text().strip() != '/dev/null':
+        raise RuntimeError('Host core_pattern must be /dev/null; launcher never changes it')
+    fs = run(['findmnt', '-n', '-o', 'FSTYPE', '-T', '/run'],
+             capture_output=True, text=True).stdout.strip()
+    if fs != 'tmpfs':
+        raise RuntimeError('/run must be tmpfs')
+    if not root.is_absolute() or root.resolve() != root or str(root) == '/':
+        raise RuntimeError('Root must be an absolute, non-symlink, separate root filesystem')
+    trusted(root, True)
+    for path in root.parents:
+        info = path.lstat()
+        # Sticky root-owned parents prevent unprivileged replacement of this
+        # root-owned runtime tree, including the existing /var/tmp installation.
+        if info.st_uid != 0 or not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError('Unsafe runtime parent: ' + str(path))
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise RuntimeError('Writable runtime parent: ' + str(path))
+    # The existing runtime root is a trusted administrator-supplied dependency,
+    # not a verified production image. Reject writable executable/config inputs.
+    for name in ('usr', 'etc'):
+        for directory, dirs, files in os.walk(root / name, followlinks=False):
+            trusted(Path(directory), True)
+            for leaf in dirs + files:
+                path = Path(directory) / leaf
+                if path.is_symlink():
+                    if path.lstat().st_uid != 0:
+                        raise RuntimeError('Untrusted runtime symlink: ' + str(path))
+                else:
+                    trusted(path, path.is_dir())
+    for name in ('usr/bin/chromium', 'usr/bin/bwrap', 'usr/bin/cage',
+                 'usr/sbin/seatd', 'usr/bin/python3'):
+        if not (root / name).exists():
+            raise RuntimeError('Missing runtime executable: ' + name)
+    return account, digest, data
+
+
+def properties(values):
+    return ['--property=' + value for value in values]
+
+
+def stop():
+    for unit in (UNIT, SEAT_UNIT):
+        if active(unit):
+            run(['systemctl', 'stop', unit])
+    if active(UNIT) or active(SEAT_UNIT):
+        raise RuntimeError('Session still active; refusing cleanup')
+    # Failed transient units otherwise retain their names and dependencies.
+    subprocess.run(['systemctl', 'reset-failed', UNIT, SEAT_UNIT],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if PAYLOAD.exists():
+        shutil.rmtree(PAYLOAD)
+    if SEAT.exists():
+        trusted(SEAT, True)
+        shutil.rmtree(SEAT)
+    if SEAT_FILE.exists():
+        trusted(SEAT_FILE)
+        if not SEAT_FILE.read_text().startswith(SEAT_HEADER):
+            raise RuntimeError('Refusing to remove an unrelated seat unit')
+        SEAT_FILE.unlink()
+        run(['systemctl', 'daemon-reload'])
+    print('Confined session stopped; volatile state discarded, not secure RAM erasure.')
+
+
+def start(root):
+    account, digest, data = preflight(root)
+    if any(active(unit) for unit in (UNIT, SEAT_UNIT, 'rockos-dev-browser.service',
+                                    'rockos-runtime-candidate.service')):
+        raise RuntimeError('Display/session already active; stop it explicitly first')
+    if PAYLOAD.exists() or SEAT_FILE.exists() or SEAT.exists():
+        raise RuntimeError('Stale session configuration; run stop before starting again')
+    if not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(root)):
+        raise RuntimeError('Runtime root path must not contain whitespace or unit specifiers')
+    trusted(Path(__file__).resolve())
+    PAYLOAD.mkdir(mode=0o755)
+    try:
+        # Seatd's socket location is compiled as /run/seatd.sock. Bind a
+        # launcher-owned tmpfs directory there without an overlapping implicit
+        # RuntimeDirectory bind (which fails on repeated systemd 245 launches).
+        SEAT.mkdir(mode=0o700)
+        (PAYLOAD / 'entropylab.html').write_bytes(data)
+        (PAYLOAD / 'launcher').write_bytes(Path(__file__).read_bytes())
+        for path in PAYLOAD.iterdir():
+            path.chmod(0o444)
+        common = [
+            'RootDirectory=' + str(root), 'MountAPIVFS=yes', 'ProtectSystem=strict',
+            'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
+            'ProtectKernelTunables=yes', 'ProtectKernelModules=yes',
+            'ProtectControlGroups=yes', 'LockPersonality=yes', 'LimitCORE=0',
+            'StandardOutput=null', 'StandardError=null', 'UMask=0077',
+            'KillMode=control-group', 'TimeoutStopSec=10', 'Restart=no',
+            'SystemCallFilter=~@reboot @swap @module @raw-io @clock',
+            'SystemCallArchitectures=native',
+        ]
+        seat = common + [
+            'PrivateNetwork=yes',
+            'BindPaths=' + str(SEAT) + ':/run', 'RestrictAddressFamilies=AF_UNIX',
+            'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_TTY_CONFIG CAP_DAC_OVERRIDE CAP_CHOWN',
+            'DevicePolicy=closed', 'DeviceAllow=char-drm rw',
+            'DeviceAllow=char-input rw', 'DeviceAllow=char-tty rw',
+        ]
+        # A dependency-owned broker stops automatically when Cage exits or
+        # crashes. No privileged cleanup command or host manager socket is
+        # exposed inside the compositor/browser service.
+        ready = ('for i in 1 2 3 4 5 6 7 8 9 10; do '
+                 'if test -S /run/seatd.sock; then chown 0:' + str(account.pw_gid) +
+                 ' /run/seatd.sock && exec chmod 0660 /run/seatd.sock; exit 1; fi; '
+                 'sleep 0.1; done; exit 1')
+        with SEAT_FILE.open('x') as file:
+            file.write(SEAT_HEADER + '[Unit]\nStopWhenUnneeded=yes\n[Service]\n' +
+                       '\n'.join(seat) + '\nExecStart=/usr/sbin/seatd -l silent\n' +
+                       "ExecStartPost=/bin/sh -c '" + ready + "'\n")
+        run(['systemctl', 'daemon-reload'])
+        browser = common + [
+            # Cage needs host udev netlink multicast for input hotplug. IP sockets
+            # remain seccomp-denied; Chromium gets its own network namespace.
+            'User=' + str(account.pw_uid), 'Group=' + str(account.pw_gid),
+            'SupplementaryGroups=video', 'CapabilityBoundingSet=',
+            'RestrictAddressFamilies=AF_UNIX AF_NETLINK',
+            'RuntimeDirectory=rockos-chromium', 'RuntimeDirectoryMode=0700',
+            'TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M /run:rw,nosuid,nodev,size=128M',
+            'BindReadOnlyPaths=' + str(PAYLOAD) + ':' + INSIDE + ' ' + str(SEAT / 'seatd.sock') + ':/run/seatd.sock /run/udev:/run/udev',
+            'MemoryMax=900M', 'TasksMax=256', 'DevicePolicy=closed',
+            'DeviceAllow=char-drm rw', 'DeviceAllow=char-input rw',
+            'BindsTo=' + SEAT_UNIT, 'After=' + SEAT_UNIT,
+        ]
+        environment = {
+            'HOME': str(STATE), 'XDG_RUNTIME_DIR': str(STATE),
+            'WLR_RENDERER': 'pixman', 'LIBGL_ALWAYS_SOFTWARE': '1',
+            'WLR_BACKENDS': 'drm,libinput', 'LIBSEAT_BACKEND': 'seatd',
+            'SEATD_SOCK': '/run/seatd.sock',
+        }
+        run(['systemd-run', '--unit=' + UNIT] + properties(browser) +
+            ['--setenv=' + k + '=' + v for k, v in environment.items()] +
+            ['/bin/sh', '-c', 'exec /usr/bin/cage -- /usr/bin/python3 ' + INSIDE + '/launcher _browser'])
+        time.sleep(3)
+        if not active(UNIT):
+            raise RuntimeError('Confined Chromium failed; inspect systemctl result, not secret-bearing logs')
+        print('CONFINEMENT QUALIFICATION ONLY: host still has development SSH/network access.')
+        print('Pinned unchanged HTML SHA-256:', digest)
+        print('No transfer media exposed; downloads exist only inside volatile browser state.')
+    except BaseException:
+        stop()
+        raise
+
+
+def browser():
+    display = os.environ['WAYLAND_DISPLAY']
+    if '/' in display or display in ('.', '..'):
+        raise RuntimeError('Unexpected compositor socket name')
+    source = Path(os.environ['XDG_RUNTIME_DIR']) / display
+    if not stat.S_ISSOCK(source.stat().st_mode):
+        raise RuntimeError('Missing compositor socket')
+    args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
+            '--cap-drop', 'ALL', '--clearenv', '--ro-bind', '/usr', '/usr',
+            '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
+            '--symlink', 'usr/lib', '/lib', '--proc', '/proc', '--dev', '/dev',
+            '--size', '134217728', '--tmpfs', '/tmp',
+            '--size', '134217728', '--tmpfs', '/home', '--dir', '/home/kiosk',
+            '--tmpfs', '/run', '--chmod', '0700', '/run',
+            '--ro-bind', str(source), '/run/wayland-0',
+            '--ro-bind', INSIDE, INSIDE, '--dir', '/etc']
+    for name in ('fonts', 'chromium', 'chromium.d', 'ld.so.cache', 'nsswitch.conf', 'passwd', 'group'):
+        path = '/etc/' + name
+        if Path(path).exists():
+            args += ['--ro-bind', path, path]
+    for key, value in {
+        'HOME': '/home/kiosk', 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
+        'XDG_RUNTIME_DIR': '/run', 'WAYLAND_DISPLAY': 'wayland-0',
+        'XDG_CACHE_HOME': '/home/kiosk/cache', 'XDG_CONFIG_HOME': '/home/kiosk/config',
+        'XDG_DATA_HOME': '/home/kiosk/data', 'GSETTINGS_BACKEND': 'memory',
+        'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/no-session-bus',
+        'LIBGL_ALWAYS_SOFTWARE': '1',
+    }.items():
+        args += ['--setenv', key, value]
+    args += ['--chdir', '/home/kiosk', '--', '/usr/bin/python3', INSIDE + '/launcher', '_verify_exec']
+    os.execv(args[0], args)
+
+
+def verify_exec():
+    # Fail inside the real browser boundary, not in a mock or an adjacent namespace.
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as error:
+            if error.errno not in (1, 13, 97):
+                raise
+        else:
+            sock.close()
+            raise RuntimeError('Internet socket creation was not denied')
+    for path in ('/run/seatd.sock', '/run/dbus/system_bus_socket', '/dev/dri',
+                 '/dev/input', '/sys', '/root', '/media', '/mnt', '/etc/shadow'):
+        if Path(path).exists():
+            raise RuntimeError('Forbidden host surface visible: ' + path)
+    try:
+        Path('/usr/rockos-write-probe').touch()
+    except OSError as error:
+        if error.errno != 30:
+            raise
+    else:
+        raise RuntimeError('Runtime filesystem is writable')
+    status = Path('/proc/self/status').read_text()
+    if 'NoNewPrivs:\t1' not in status or 'CapEff:\t0000000000000000' not in status:
+        raise RuntimeError('Missing privilege confinement')
+    report = {'network_socket_denied': True, 'host_surfaces_hidden': True,
+              'runtime_read_only': True, 'no_new_privileges': True,
+              'html_sha256': hashlib.sha256(Path(INSIDE + '/entropylab.html').read_bytes()).hexdigest()}
+    Path('/home/kiosk/confinement.json').write_text(json.dumps(report))
+    args = ['/usr/bin/chromium', '--ozone-platform=wayland', '--disable-gpu',
+            '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+            '--disable-breakpad', '--disable-crash-reporter',
+            '--user-data-dir=/home/kiosk/chromium', '--kiosk', 'file://' + INSIDE + '/entropylab.html']
+    os.execv(args[0], args)
+
+
+def main():
+    if sys.argv[1:] == ['_browser']:
+        browser()
+    if sys.argv[1:] == ['_verify_exec']:
+        verify_exec()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('start', 'stop', 'status', 'check'))
+    parser.add_argument('--root', type=Path, default=Path('/var/tmp/rockos-runtime-candidate'))
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('run with sudo; browser and compositor run as the dedicated non-login account')
+    os.umask(0o022)
+    with open('/run/rockos-chromium.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == 'start':
+            start(args.root)
+        elif args.action == 'stop':
+            stop()
+        elif args.action == 'check':
+            _, digest, _ = preflight(args.root)
+            print('Preflight passed; pinned HTML SHA-256:', digest)
+        else:
+            for unit in (UNIT, SEAT_UNIT):
+                run(['systemctl', '--no-pager', 'show', unit, '-p', 'ActiveState',
+                     '-p', 'SubState', '-p', 'Result'])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        print('rockos-chromium:', error, file=sys.stderr)
+        sys.exit(1)
