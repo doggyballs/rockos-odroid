@@ -2,7 +2,7 @@
 
 Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
 
-**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 runs on the actual board using a development Firefox/Xorg session. The selected Waveshare HDMI/USB-touch display has physical acceptance, including persistent touch after reboot. Chromium is the preferred candidate after bounded functional, physical and confinement qualification. A pinned Debian ARM64 runtime tar now builds and passes QEMU checks plus native HDMI, chooser, confinement and session-lifecycle smoke; physical input acceptance for that exact package combination remains pending. Independent RockOS SD boot and production OS acceptance remain open. Vu8S is deferred. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
+**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 runs on the actual board using a development Firefox/Xorg session. The selected Waveshare HDMI/USB-touch display has physical acceptance, including persistent touch after reboot. Chromium is the preferred candidate after bounded functional, physical and confinement qualification. The pinned Debian ARM64 runtime passes QEMU checks, native HDMI/chooser/confinement/session-lifecycle smoke and the exact-stack physical input checklist. Operator noted possible slight input lag after USB hotplug; performance acceptance remains open. Independent RockOS SD boot and production OS acceptance remain open. Vu8S is deferred. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
 
 ## Start here
 
@@ -53,8 +53,8 @@ package versions, build-input hashes, tool versions and ARM64 execution
 results. Third-party documentation/licenses are retained. This manifest is
 not a complete SBOM/corresponding-source release, and no byte-reproducibility
 claim follows from one build. Bounded native display, chooser, sandbox and
-lifecycle smoke passed; exact-stack physical input, full workflow and
-sustained resource acceptance remain open.
+lifecycle smoke and the exact-stack physical input checklist passed.
+Full workflow and sustained resource/latency acceptance remain open.
 See [native runtime evidence](docs/vendor-runtime-smoke.md) for measured
 versions, hashes and remaining gates.
 
