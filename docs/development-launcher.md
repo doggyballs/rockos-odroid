@@ -70,3 +70,39 @@ sudo rockos-dev stop
 ```
 
 Stop removes `/run/rockos-dev/Xorg.log`; collect it before stopping when diagnosing a failure. Startup failure cleanup removes runtime files; service output remains in the system journal. This launcher does not modify the bootloader, kernel, DT overlays, default target or display-manager configuration. Vu8S needs separate hardware/configuration acceptance before using this launcher there.
+
+## Standalone Debian startup design
+
+Design only: no standalone units, boot activation or production filesystem policy are implemented by this section. The qualified `scripts/rockos-chromium` still uses Ubuntu's system manager and a separate runtime root. Its preflight deliberately rejects `/` as the runtime root; pointing it at `/` is not a supported conversion.
+
+### Packaging and boot boundary
+
+Use one Debian root filesystem for PID 1 and the kiosk, not a second Ubuntu host or a nested copy of the Debian runtime. Reuse the qualified Chromium/bubblewrap and seatd/Cage confinement contracts when implementing static units. Keep the existing development launcher working until the standalone path passes native acceptance; do not weaken its separate-root guard to simulate that acceptance.
+
+The retained 292-package manifest already includes systemd/systemd-sysv `257.13-1~deb13u1`, util-linux/mount `2.41.5-0+deb13u1`, and libudev1, but not the udev daemon or kmod. Presence of `/sbin/init` does not make this tar boot-ready. Explicitly pin the init/device-management packages in the standalone build profile, add udev and kmod, and audit package-enabled units rather than inheriting their defaults. D-Bus packages are present; this does not authorize exposing the system bus to Chromium.
+
+Initial standalone development image: retain the coherent vendor kernel/DTB/firmware baseline as hashed development inputs, with matching modules and an image-specific initramfs/boot script. Do not run the vendor host's flash-kernel hooks or update its initramfs to assemble another image. Preserve the Waveshare `dwav_usb_mt` blacklist and USB-ID-specific `usbhid` quirk from [the display contract](hdmi-display.md) in the new root and initramfs. Use fresh filesystem identifiers; never copy the eMMC root UUID into the SD boot command line.
+
+Captured kernel configuration supports namespaces, seccomp, tmpfs, memory/PID cgroups and cgroup BPF. `hid_multitouch`, `usbhid`, device mapper, dm-verity and SquashFS are modules. The image must supply/load matching modules at the required boot stage; config symbols alone do not prove they are available. The qualified host uses systemd 245/cgroup v1, whereas the packaged init is systemd 257: cgroup hierarchy, device filtering, limits and cleanup must be requalified with the latter actually running as PID 1.
+
+### Startup and ownership
+
+1. PID 1 mounts the intended system root read-only, establishes `/run` and other designated volatile mounts, starts udev, loads required modules and applies the touch binding. Keep `/boot` unmounted during ordinary appliance use. Production has no swap/hibernation, persistent crash collector or persistent journal; establish the core-dump policy before starting the kiosk.
+2. A root-owned preflight verifies the selected application pin and immutable input ownership, expected writable mounts, no swap, disabled core persistence, and the configured DRM/display identity. Choose the intended connector/mode deterministically; do not rely on `card0` enumeration or an arbitrary first connected screen. Missing/ambiguous hardware fails visibly rather than selecting another output silently.
+3. Preflight creates only fixed-path volatile session payload/state. Use a dedicated locked non-login kiosk account without sudo or host credentials. Package the account and narrowly required device groups explicitly; do not copy the Ubuntu account database.
+4. A dependency-owned seatd unit provides privileged device brokerage. Cage runs unprivileged, with zero effective capabilities and the existing restricted device policy. Preserve host udev netlink delivery to Cage for hotplug while denying IP sockets; placing Cage in an isolated network namespace previously broke hotplug.
+5. Chromium runs through the existing bubblewrap boundary and its own sandbox. It sees only the Wayland socket, selected read-only libraries/config/application and bounded volatile state—not seatd, system D-Bus, storage devices, raw input/DRM, a manager socket or a shell endpoint. Preserve the actual-launch-path confinement self-check.
+6. Normal End Session or a compositor crash stops the whole browser cgroup and its seat broker, then removes fixed-path volatile state. Keep `Restart=no`; do not silently reopen the application or hide failure in a restart loop. The initial standalone design ends at a neutral console/status surface, with a fresh boot starting a new session. A later trusted local restart/provenance UI is separate from EntropyLab.
+
+Session preparation/cleanup must be host-owned units outside the browser namespace, with no browser-supplied paths/commands. Broker readiness must be bounded and its socket ownership verified before Cage starts. Preserve serialization and refusal of concurrent sessions. A boot failure must expose a sanitized stage/result on the local console, not application inputs; production must not fall back to a debug shell or unrelated eMMC/network OS.
+
+### Filesystem and profile policy
+
+- System executables, configuration, application and expected hashes: immutable during a session. Read-only mounting initially prevents ordinary writes but is not authenticated boot. D09 later authenticates the boot chain and root hash; dm-verity without an authenticated root hash is insufficient.
+- `/run`, `/tmp`, browser HOME/profile/downloads, caches and permitted logs: explicitly bounded RAM-backed storage. Enumerate other writable paths required by PID 1/udev; do not add a whole-root writable overlay to conceal missing policy.
+- Development profile: visibly marked, public vectors only, explicitly provisioned diagnostic access and no copied/default credentials. Production profile: no SSH server/debug login, host networking or arbitrary automount; authenticate updates outside application sessions.
+- Import/export media remain separate from system storage and absent from the browser until P43 supplies an explicit controlled interface. The successful volatile file-picker test does not implement removable-media access.
+
+### Required acceptance before deployment
+
+Build into a new artifact without touching the live board's boot files. First inspect packaged units/accounts/mount policy and exercise their negative cases. Then, only after P05 recovery and an explicitly authorized SD flash, boot with the packaged PID 1 and prove: actual root/versions, deterministic HDMI/touch, launch-path denials, normal/crash cleanup, idle/load limits, absence of listeners/persistent canaries, repeated cold boot and recovery. Test missing display, invalid HTML, unavailable broker and memory pressure without silent fallback. QEMU CLI or unit syntax checks cannot close these native boot gates. eMMC overwrite and secure-boot fuse programming remain separately unauthorized.
