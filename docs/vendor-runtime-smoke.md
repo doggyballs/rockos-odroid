@@ -451,3 +451,26 @@ Operator reported “all tests passed” for the temporary Chromium keyboard ses
 Acceptance is specific to retained experimental HTML SHA-256 `f47cf4beafac80407ff43b545725b2745ee35224e3bf5f831b390f8f3fef9d04`, launched with `?osk=1`, not the stock release or a reproducible build of the branch tip. The earlier artifact-attribution limitation remains. Initial review timed out safely to Firefox; the test was reopened with a 60-minute rollback and later restarted at operator request before the passing report.
 
 After the report, candidate was `inactive/dead`, `Result=success`, and runtime directory absent. Stopped seat broker, restored Firefox, verified all three services and installed/runtime release hashes, and observed the settled warning on HDMI (initial startup capture was black). Cancelled rollback and removed staged experimental HTML. No permanent application, browser-selection or boot changes. Physical checklist evidence is the operator report; heavier workloads, production confinement, artifact provenance and nonce-verdict correction remain separate gates.
+
+### Keyboard rebuild and larger Chromium workloads — 2026-10-29
+
+Built the experimental `osk-v1-durable` checkout at `3a442354c3028a1bc6b78866b67b88a525e8ab36` twice with `node scripts/build.mjs --out <separate-temporary-directory>`. Both 6,921,024-byte HTML outputs had SHA-256 `83ebd32736e9370c348ad3dd17f267da651d1973509c0fe9ee0723e9bf4856f6`. The retained physically tested artifact (`f47cf4be…`) is not that exact build: its footer and LifeHash identify `39f6ec030f38e347403bdf480c0c45e9b811167a`, and its service-worker cache token differs. Normalizing those commit labels and cache token made the HTML bytes equal. This bounds the discrepancy; it does not retroactively make the old hash reproducible from the branch tip.
+
+The new hash was separately staged under temporary Chromium with `?osk=1` and verified on the board. Native injected touch opened its numeric keypad; wrong digit `1` left confirmation disabled, backspace followed by required digit `2` enabled it, and confirmation opened the application. Modal controls remained above the keypad. End Session exited successfully and removed the runtime directory. This is a bounded native smoke, not a repeat of the operator's full physical checklist on the new hash.
+
+Larger workloads used the unchanged pinned v1.0.0 release, isolated Chromium/Cage, software rendering and the existing 900M cgroup limit. Measurements below are whole candidate-service cgroup v1 memory/current/high-water and `cpuacct.usage`, not browser-process RSS. CPU deltas include surrounding UI activity; observation windows are not precise operation latency or throughput benchmarks.
+
+| Workload | Post-operation memory | Session high-water at sample | CPU delta / observation window |
+| --- | ---: | ---: | ---: |
+| Native import/render, 100-input public PSBT | 265.68 MiB | 296.28 MiB | 1.931 CPU s / 6.212 s |
+| Native import/render, 1,000-input public PSBT | 300.25 MiB | 305.78 MiB | 5.696 CPU s / 9.325 s |
+| Large-result idle observation | 305.24 → 313.36 MiB | 313.61 MiB at end | 0.377 CPU s / 33.300 s |
+| Four-worker finite passphrase search | 292.59 MiB | 334.22 MiB | 15.695 CPU s / 9.181 s |
+
+All samples had `memory.failcnt=0`. The 334.22 MiB high-water was already reached before the worker launch during key/UI preparation; do not attribute that peak to workers alone. Host `MemAvailable` was 1,546,456 kB after the worker observation. The short idle window is not a leak/soak test.
+
+Reproducible PSBT construction: embit `PSBT(Transaction(...))`, N inputs with txid bytes `i+1` encoded as 32-byte big-endian values and vout index 0; each input has a 42,000-sat witness UTXO with script `0014` + twenty `22` bytes. One output pays `40000*N` sats to script `0014` + twenty `11` bytes. N=100 serialized to 7,653 bytes, SHA-256 `aff66e4630488e5423dc70e104663709014df7b980277dddcc7dc8a5a96666aa`; N=1,000 serialized to 76,055 bytes, SHA-256 `289d85db27a916c1ec8642936649f8c1065a6cb9db800eca773add40819f23ea`. These are synthetic unsigned transactions, not independently authenticated funding data.
+
+Worker setup: public BIP39 `abandon` ×11 + `about`, empty base passphrase, derived key fingerprint `73c5da0a`; Vanity Address existing-key passphrase search, Native SegWit P2WPKH, custom characters `zzzz`, passphrase length 8, start counter 0, range 1,000, four workers, stop-on-first-match unchecked. Native display reported “Range complete: 1,000 candidates, 0 matches. Next counter: 1000.” This exercises bounded worker completion, not independent verification of every searched candidate.
+
+Restoration: stopped seat broker and input helper; restored Firefox and verified all three development services plus installed/runtime pinned-release hashes. Observed the stock warning on HDMI. Cancelled the rollback timer; removed staged rebuilt HTML, transferred fixture and transient input/capture files. Temporary local build outputs were removed. No permanent browser selection, application, boot or storage changes. Chromium remains preferred for continued qualification; production confinement, full workflow coverage and the independent contradictory nonce-verdict blocker remain open. These larger workloads were not rerun on WPE and do not establish a new matched-runtime comparison.
