@@ -435,3 +435,11 @@ Remaining acceptance is not closed: the contradictory security verdict needs an 
 ### Firefox physical touch acceptance — 2026-10-29
 
 Operator returned to the panel and reported “all those tests passed” for the restored Firefox baseline: warning acknowledgement, finger swipes up/down in main page content away from the scrollbar, scrolling rather than text selection, and normal control taps. This closes physical acceptance of the `MOZ_USE_XINPUT2=1` scrolling repair. Evidence is the operator report, not a new automated run. It does not qualify Chromium, the experimental on-screen-keyboard fork, or production confinement; the nonce-verdict blocker remains open.
+
+### Chromium physical touch acceptance — 2026-10-29
+
+Operator reported all six physical checklist steps passed and described “The whole experience was very smooth, good scrolling.” Scope: touch acknowledgement with external-keyboard digit entry, main-content finger scrolling without text selection, tabs/fields/dropdowns, native file-picker cancellation and continued usability, selection of the public 187-byte PSBT (42,000-sat claimed input / 40,000-sat output / 2,000-sat fee with incomplete-analysis warnings), and End Session. This was unchanged pinned v1.0.0 under temporary Chromium, not the experimental keyboard artifact.
+
+Post-test service observation: candidate `inactive/dead`, `Result=success`, and runtime directory absent. The subsequent redundant stop found the transient candidate unit already unloaded. Stopped seat broker, restored Firefox, verified all three development services and installed/runtime hashes, visually checked the warning screen, and cancelled the rollback timer. No persistent runtime selection or boot/application changes. Physical results are operator evidence, not repeated automated tests.
+
+Chromium is now the preferred candidate for continued qualification on compatibility and physical usability evidence, not a selected production runtime. Experimental keyboard physical acceptance, heavier workload resource checks, production confinement and the application nonce-verdict blocker remain open.
