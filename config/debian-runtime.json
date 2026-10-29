@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "mmdebstrap_version": "mmdebstrap 1.4.3",
+  "archive_keyring_sha256": "0ae76038c1b1c9dd42647f0d71733523a7633b371d2f2ce9b7ea39b1a95e53ce",
+  "architecture": "arm64",
+  "suite": "trixie",
+  "snapshot": "20261029T000000Z",
+  "variant": "minbase",
+  "components": ["main"],
+  "packages": [
+    "chromium", "cage", "seatd", "bubblewrap", "python3",
+    "fonts-dejavu-core", "libgl1-mesa-dri"
+  ],
+  "repositories": [
+    {"archive": "debian", "suite": "trixie"},
+    {"archive": "debian-security", "suite": "trixie-security"}
+  ],
+  "qualification": "Development runtime only; not a bootable or production-qualified OS image."
+}

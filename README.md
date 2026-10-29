@@ -2,7 +2,7 @@
 
 Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
 
-**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 runs on the actual board using a development Firefox/Xorg session; public BIP84 addresses matched and QR rendered. The selected Waveshare 7inch HDMI LCD (C), 1024×600, has user-confirmed picture, external keyboard input and USB touch after a driver correction. Persistent driver selection survived a reboot; the unchanged application was restarted successfully, and the user confirmed physical touch works after reboot. Vu8S is deferred. Independent RockOS SD boot and production Cog/WPE runtime remain unvalidated. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
+**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 runs on the actual board using a development Firefox/Xorg session. The selected Waveshare HDMI/USB-touch display has physical acceptance, including persistent touch after reboot. Chromium is the preferred candidate after bounded functional, physical and confinement qualification. A pinned Debian ARM64 runtime tar now builds and passes QEMU execution checks; that new package combination still needs native qualification. Independent RockOS SD boot and production OS acceptance remain open. Vu8S is deferred. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
 
 ## Start here
 
@@ -20,6 +20,43 @@ python3 scripts/fetch_entropylab.py --gpg required
 ```
 
 Requirements: Python 3 and GnuPG; internet access for the initial fetch. Downloads stay in ignored artifacts/. Signatures checked against keys obtained from the same release do not independently authenticate the publishers. See verification documentation for trust limits.
+
+## Build the Debian runtime
+
+This produces a standalone runtime tar for qualification under the existing
+`rockos-chromium` host launcher, **not a bootable disk image or a production OS**.
+It does not install anything on the board, enable services, or flash storage.
+
+Build-host prerequisites: Python 3.11+, mmdebstrap, arch-test, QEMU ARM64
+binfmt emulation, uidmap/subordinate UID support, and Debian archive keys.
+The qualified host is Ubuntu 24.04 with mmdebstrap 1.4.3. The builder checks
+the exact bootstrap version and archive-keyring digest in
+`config/debian-runtime.json`; changes require an explicit reviewed pin update.
+Keep the Buildroot cross-compiler separate: it is not used for this
+binary-package-based runtime build.
+
+```sh
+scripts/build-debian-runtime build \
+  --html artifacts/entropylab/v1.0.0/entropylab.html \
+  --output artifacts/debian-runtime/rockos-trixie-arm64-20261029.tar
+```
+
+Default mode is rootless `unshare`; `--mode root` is available for a separately
+authorized privileged build. The fixed Debian and Debian-security snapshot
+URLs retain APT signature/hash verification. Only historical repository
+expiry checking is disabled. No Recommends are installed. The original HTML
+is verified before staging, inside the build hook, and again in the output.
+Existing output is never overwritten; failed builds do not publish a tar.
+
+The tar includes `usr/share/rockos/runtime-manifest.json` with binary/source
+package versions, build-input hashes, tool versions and ARM64 execution
+results. Third-party documentation/licenses are retained. This manifest is
+not a complete SBOM/corresponding-source release, and no byte-reproducibility
+claim follows from one build. Hardware display/input, actual sandbox
+behavior, resource use and lifecycle must be requalified with the exact tar.
+See [native runtime evidence](docs/vendor-runtime-smoke.md) for measured
+versions, hashes and remaining gates.
+
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; production SD versus eMMC storage is unresolved. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
 

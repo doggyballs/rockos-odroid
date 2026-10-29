@@ -552,3 +552,37 @@ Source licensing: kernel `COPYING` specifies GPL-2.0 with Linux-syscall-note and
 Operator subsequently selected the minimal Debian-based route; PLAN.md D08 resolves Q11 and supersedes the Buildroot wording in P20. Checked a fixed Debian snapshot endpoint (`https://snapshot.debian.org/archive/debian/20261029T000000Z/dists/trixie/Release`): metadata identifies stable Debian 13.7. This read alone is not archive-signature verification or a dependency lock.
 
 Bootstrap access checks on the build VM: `command -v mmdebstrap debootstrap proot qemu-aarch64-static dpkg-deb unshare fakeroot` found only dpkg-deb, unshare and fakeroot. APT has candidates for mmdebstrap, debootstrap, QEMU and proot, but they are not installed. `sudo -n true` requires a password. `unshare --user --map-root-user --mount true` failed writing `/proc/self/uid_map` with `Operation not permitted`. Debian archive-keyring and uidmap packages are also absent. Do not weaken host namespace restrictions, grant blanket passwordless sudo, or equate package extraction/proot with a production sandbox to work around this. Next operator action is installing build dependencies on the VM and coordinating the privileged bootstrap command; no board reboot or media flash is needed for that step.
+
+### Pinned Debian ARM64 runtime build — 2026-10-29
+
+Operator installed mmdebstrap `1.4.3-6`, qemu-user-static `1:8.2.2+ds-0ubuntu1.18`, binfmt-support `2.2.2-7`, debian-archive-keyring `2023.4ubuntu1` and uidmap `1:4.13+dfsg1-4ubuntu3.2` on the build VM. The newly available uidmap tooling allowed mmdebstrap's subordinate-user namespace path to succeed; the earlier direct `unshare --map-root-user` failure did not establish that this supported bootstrap path was impossible.
+
+`arch-test` was omitted by the initial no-Recommends installation. Downloaded Ubuntu's `arch-test_0.21-1_all.deb` into ignored artifacts, extracted it locally, and adjusted only the staged script's helper-directory lookup to its extracted `usr/lib/arch-test` location. No host installation or global permission change was made. Put `artifacts/bootstrap-tools/usr/bin` first on PATH for this run. Normal future build hosts should install arch-test rather than depend on this local staging.
+
+Implemented `scripts/build-debian-runtime` and `config/debian-runtime.json`. Inputs pin Debian trixie and trixie-security snapshots at `20261029T000000Z`, mmdebstrap 1.4.3, and archive keyring SHA-256 `0ae76038c1b1c9dd42647f0d71733523a7633b371d2f2ce9b7ea39b1a95e53ce`. APT signature and package-hash checks remain enabled; historical Valid-Until checking alone is disabled. The minbase build explicitly adds Chromium, Cage, seatd, bubblewrap, Python, DejaVu fonts and Mesa software-rendering support without Recommends. No kernel, bootloader, startup unit or production profile is installed.
+
+The first real build configured all packages but failed at the customize hook because subordinate root could not traverse the user's private home directory. Fixed the builder to stage only public script/config/keyring/HTML inputs in a unique read-only-file, traversable temporary directory. The user's home permissions were not changed. Staging and incomplete tar files are removed automatically. The corrected complete build succeeded using:
+
+```sh
+env PATH="$PWD/artifacts/bootstrap-tools/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  scripts/build-debian-runtime build \
+  --html artifacts/entropylab/v1.0.0/entropylab.html \
+  --output artifacts/debian-runtime/rockos-trixie-arm64-20261029.tar
+```
+
+Output: **973,309,440 bytes**, 292 installed packages, tar SHA-256 `1e2018c891167bdc9760ed2fca2d5fcab2b6f53d8e4108f4876310c7140e99a8`. The earlier sid development candidate contained 358 packages; package count is not an exploitability or RAM measurement. The tar contains unchanged EntropyLab under `/opt/rockos-dev/releases/v1.0.0/`, the release pin, and `/usr/share/rockos/runtime-manifest.json` recording exact binary/source package versions, build-input hashes and execution results. HTML hash matched the original pin before staging, inside the hook and after tar creation. Build inputs retain full third-party docs/licenses; corresponding-source/SBOM release work remains open.
+
+| Component | Packaged version |
+| --- | --- |
+| Chromium/common | `156.0.8078.47-1~deb13u1` |
+| Cage / wlroots | `0.2.0-2` / `0.18.2-3` |
+| seatd | `0.9.1-1` |
+| bubblewrap | `0.12.0-1~deb13u1` |
+| libc6 | `2.41-12+deb13u4` |
+| Python default | `3.13.5-1` |
+
+Real ARM64 executables ran through QEMU inside the configured root: Chromium reported version 156.0.8078.47 on Debian 13, bubblewrap 0.12.0 and Python 3.13.5. Required bubblewrap flags were present. Cage and seatd executable files were present, but their compositor/device behavior was not exercised in emulation. The build rejected unwanted host-service packages (SSH server, Dropbear, ModemManager, udisks2, snapd, NetworkManager, multipath-tools) if present and removed generated host resolver/hostname/machine identity. It does not establish offline policy for arbitrary use of this root outside the confined launcher.
+
+Post-build inspection verified all 14,215 archived `/usr` and `/etc` entries have root ownership, with non-symlinks not writable by group/other, matching that portion of the host launcher's preflight contract. Negative command smokes rejected altered HTML without publishing output, rejected a wrong archive keyring, and preserved an existing output file unchanged. No permanent wiring tests were added.
+
+Transferred the exact tar to a fresh user-owned staging directory on the ODROID; board SHA-256 matched. Firefox, window-manager and Xorg services remained active; board root had 22 GiB free afterward. The archive is **not extracted, launched or booted** on the board. The stable runtime differs from the previously qualified sid Cage/wlroots/libc stack and needs native HDMI/input/chooser/sandbox/lifecycle requalification. Privileged extraction and launch require operator terminal interaction; no sudo credentials or blanket grants requested. P20/P22 have a working runtime artifact, not completed production profiles; P23/P24/P25, boot/recovery and kernel minimization remain open.

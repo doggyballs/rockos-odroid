@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Build a signed-snapshot ARM64 runtime tar; never install or flash it."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+BASE = Path(__file__).resolve().parent.parent
+CONFIG = BASE / 'config/debian-runtime.json'
+PIN = BASE / 'config/entropylab-release.json'
+
+
+def run(args):
+    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+
+
+def verified_html(path, pin):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != pin['html_sha256']:
+        raise RuntimeError('HTML does not match the pinned upstream release')
+    return data
+
+
+def customize(root, html):
+    config = json.loads(CONFIG.read_text())
+    pin = json.loads(PIN.read_text())
+    data = verified_html(html, pin)
+    destination = root / 'opt/rockos-dev/releases' / pin['release']
+    destination.mkdir(parents=True)
+    (destination / 'entropylab.html').write_bytes(data)
+    (destination / 'entropylab.html').chmod(0o444)
+    (root / 'opt/rockos-dev/release.json').write_text(PIN.read_text())
+    versions = run(['chroot', str(root), '/usr/bin/dpkg-query', '-W',
+                    '-f=${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n'])
+    packages = [dict(zip(('package', 'version', 'architecture', 'source', 'source_version'),
+                        row.split('\t'))) for row in versions.splitlines()]
+    forbidden = {'openssh-server', 'dropbear', 'modemmanager', 'udisks2', 'snapd',
+                 'network-manager', 'multipath-tools'}
+    present = {p['package'].split(':')[0] for p in packages}
+    if present & forbidden:
+        raise RuntimeError('Unexpected host-service packages: ' + str(present & forbidden))
+    smoke = {}
+    for command in (['/usr/bin/chromium', '--version'],
+                    ['/usr/bin/bwrap', '--version'], ['/usr/bin/python3', '--version']):
+        smoke[command[0]] = run(['chroot', str(root)] + command)
+    help_text = run(['chroot', str(root), '/usr/bin/bwrap', '--help'])
+    for option in ('--unshare-all', '--size', '--cap-drop', '--clearenv'):
+        if option not in help_text:
+            raise RuntimeError('Required bubblewrap option missing: ' + option)
+    for name in ('usr/bin/cage', 'usr/sbin/seatd'):
+        if not (root / name).is_file():
+            raise RuntimeError('Missing compositor executable: ' + name)
+    # No generated credentials, host resolver, or machine identity in the tar.
+    for name in ('etc/resolv.conf', 'etc/hostname', 'etc/machine-id', 'var/lib/dbus/machine-id'):
+        (root / name).unlink(missing_ok=True)
+    report = root / 'usr/share/rockos'
+    report.mkdir(parents=True)
+    manifest = {
+        'schema_version': 1, 'runtime': config, 'application': pin,
+        'application_measured_sha256': hashlib.sha256(data).hexdigest(),
+        'build_inputs': json.loads((BASE / 'config/build-inputs.json').read_text()),
+        'packages': packages, 'execution_smoke': smoke,
+        'limitations': ['No hardware display or sandbox qualification in QEMU user emulation',
+                        'Not a bootable image; no host services or kernel configured',
+                        'Snapshot signature checking enabled; historical expiry checking disabled',
+                        'Package manifest is not a complete licensing/source distribution'],
+    }
+    (report / 'runtime-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+
+
+def assemble(args, staging):
+    config = json.loads((staging / 'config/debian-runtime.json').read_text())
+    pin = json.loads((staging / 'config/entropylab-release.json').read_text())
+    output = args.output.resolve()
+    if output.exists():
+        raise RuntimeError('Refusing to replace existing output: ' + str(output))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    hook = shlex.join(['/usr/bin/python3', str(staging / 'scripts/build-debian-runtime'), '_customize'])
+    hook += ' "$1" ' + shlex.quote(str(staging / 'entropylab.html'))
+    command = ['mmdebstrap', '--mode=' + args.mode, '--format=tar',
+               '--architectures=' + config['architecture'], '--variant=' + config['variant'],
+               '--keyring=' + str(staging / 'archive-keyring.gpg'),
+               '--aptopt=Acquire::Languages "none"',
+               '--aptopt=APT::Install-Recommends "false"',
+               '--include=' + ','.join(config['packages']), '--customize-hook=' + hook,
+               config['suite'], '-']
+    command += ['deb [check-valid-until=no] https://snapshot.debian.org/archive/' +
+                repo['archive'] + '/' + config['snapshot'] + '/ ' + repo['suite'] +
+                ' ' + ' '.join(config['components']) for repo in config['repositories']]
+    # The parent opens the output: subordinate namespace UIDs need no access
+    # to the caller's output directory. Publication never overwrites a file.
+    with tempfile.NamedTemporaryFile(dir=output.parent, suffix='.partial') as temporary:
+        subprocess.run(command, stdout=temporary, check=True)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        with tarfile.open(temporary.name) as archive:
+            member = './opt/rockos-dev/releases/' + pin['release'] + '/entropylab.html'
+            packaged = archive.extractfile(member).read()
+            if hashlib.sha256(packaged).hexdigest() != pin['html_sha256']:
+                raise RuntimeError('Packaged HTML failed post-build verification')
+            manifest = json.load(archive.extractfile('./usr/share/rockos/runtime-manifest.json'))
+        os.chmod(temporary.name, 0o644)
+        os.link(temporary.name, output)
+    with output.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    print(json.dumps({'artifact': str(output), 'sha256': digest,
+                      'packages': len(manifest['packages']),
+                      'execution_smoke': manifest['execution_smoke'],
+                      'qualification': config['qualification']}, indent=2))
+
+
+def build(args):
+    config = json.loads(CONFIG.read_text())
+    pin = json.loads(PIN.read_text())
+    data = verified_html(args.html, pin)
+    builder_version = run(['mmdebstrap', '--version'])
+    if builder_version != config['mmdebstrap_version']:
+        raise RuntimeError('Bootstrap version differs from configured pin')
+    keyring = args.keyring.read_bytes()
+    if hashlib.sha256(keyring).hexdigest() != config['archive_keyring_sha256']:
+        raise RuntimeError('Archive keyring differs from configured trust-root pin')
+    # Subordinate namespace root cannot traverse private home directories.
+    # Stage only public, immutable build inputs; never chmod the user's home.
+    with tempfile.TemporaryDirectory(prefix='rockos-runtime-inputs-', dir='/tmp') as directory:
+        staging = Path(directory)
+        staging.chmod(0o755)
+        inputs = {
+            'scripts/build-debian-runtime': Path(__file__).read_bytes(),
+            'config/debian-runtime.json': CONFIG.read_bytes(),
+            'config/entropylab-release.json': PIN.read_bytes(),
+            'entropylab.html': data,
+            'archive-keyring.gpg': keyring,
+        }
+        provenance = {
+            'mmdebstrap': builder_version,
+            'qemu': run(['qemu-aarch64-static', '--version']),
+            'python': sys.version,
+            'input_sha256': {name: hashlib.sha256(body).hexdigest() for name, body in inputs.items()},
+        }
+        inputs['config/build-inputs.json'] = (json.dumps(provenance, indent=2) + '\n').encode()
+        for name, body in inputs.items():
+            path = staging / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.chmod(0o755)
+            path.write_bytes(body)
+            path.chmod(0o444)
+        assemble(args, staging)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    public = commands.add_parser('build')
+    public.add_argument('--html', type=Path, required=True)
+    public.add_argument('--output', type=Path, required=True)
+    public.add_argument('--mode', choices=('unshare', 'root'), default='unshare')
+    public.add_argument('--keyring', type=Path, default=Path('/usr/share/keyrings/debian-archive-keyring.gpg'))
+    internal = commands.add_parser('_customize')
+    internal.add_argument('root', type=Path)
+    internal.add_argument('html', type=Path)
+    args = parser.parse_args()
+    if args.command == 'build':
+        build(args)
+    else:
+        customize(args.root, args.html)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print('build-debian-runtime:', error, file=sys.stderr)
+        sys.exit(1)
