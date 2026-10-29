@@ -509,3 +509,42 @@ Manual interface: `sudo rockos-chromium check`, `start`, `status`, `stop`; `--ro
 Restoration verified: Firefox/Xorg/window-manager services running, installed and runtime application hashes matched, `MOZ_USE_XINPUT2=1` preserved, stock warning visible on HDMI. Original host core pattern restored byte-for-byte; rollback timer/input helper stopped; temporary probes, diagnostics, canaries, staged launcher and generated unit/payload/socket directories removed. No Chromium processes remained. The root-owned launcher and dedicated account remain for repeat qualification; the candidate root gained Python 3 as a launcher dependency.
 
 Remaining production gates: immutable/reproducible boot image and runtime provenance, system-wide offline policy with no development SSH/credentials, production swap/hibernation/core/logging policy, power-loss/residue and sustained-load testing, controlled transfer-media import/export, full workflow and physical qualification under the final image, and the independent contradictory nonce-verdict defect in the upstream application. Transfer media remain inaccessible; this session does not accept a usable removable-media workflow or certify the appliance for real secrets.
+
+### Minimal-rootfs prerequisites and vendor DTB reconstruction — 2026-10-29
+
+Read-only live continuation: SSH succeeded; `sudo -n true` reported that a password is required. No credentials were requested or stored. Firefox/Xorg/Openbox remained running; no service, network, boot, storage or kernel changes were made. `systemctl --plain list-units --type=service --state=running` listed 26 services, including ModemManager, multipathd, snapd, udisks2, SSH, logging and network services. `lsmod` included camera/V4L2, Btrfs, RAID/multipath and IPv6 support. These are candidates for exclusion from a separate production image, not permission to remove components from the recovery host. Root remained writable ext4; `free -m` reported zero swap.
+
+The candidate root's dpkg database contains 358 packages. Measured versions: Chromium/chromium-common `156.0.8078.47-1`, Cage `0.3.1-1`, bubblewrap `0.13.1-1`, seatd `0.9.3-1`, wlroots `0.20.2-1`, libc6 `2.43-7`, Python `3.14.8-1`, systemd `262.1-1`. This is a development inventory, not a production dependency lock. Host systemd used for confinement is distinct from systemd installed inside the candidate root. Local ignored inventory: `artifacts/kernel-reconstruction/candidate-packages.tsv`. Build host had 56 GiB free; board root had 23 GiB free.
+
+P20 route blocker: the retained Buildroot package tree has no standalone Chromium package; its Chromium directories are under Qt5 WebEngine, the older engine already rejected in the prior-build review. Do not silently substitute that engine or WPE for the qualified Chromium runtime. Recommended decision is a minimal Debian-based rootfs with distro-maintained Chromium, explicit package/source pins and image-level offline/persistence policy. This changes the planned Buildroot route and requires operator agreement. Alternative: retain Buildroot and own a current Chromium external package, dependencies, cross-build integration and ongoing security updates. Do not transplant Debian binaries into a different libc/runtime without qualifying that ABI mixture.
+
+P21 concrete reconstruction:
+
+- Public source candidate: [Hardkernel Linux commit `72b282f7564db3b9436944b307b340fc2333a88e`](https://github.com/hardkernel/linux/commit/72b282f7564db3b9436944b307b340fc2333a88e), selected from `odroidm1-5.10.y` history before the packaged kernel's 2025-04-02 timestamp. Date proximity alone is not exact kernel attribution.
+- Download: `https://codeload.github.com/hardkernel/linux/tar.gz/72b282f7564db3b9436944b307b340fc2333a88e`; measured archive SHA-256 `0527757f831e1c8b25946b5e1385f08d89166ba609572fafda83e7765704dc1d` (download fingerprint, not independent signer authentication).
+- Rechecked the captured working archive SHA-256: `6bab14fcba8de9b6317b7d64a98e4a49868026b0b1cb2676703b37596bf86a06`, matching the recorded baseline. Extracted `boot/config-5.10.0-odroid-arm64`, SHA-256 `f0b3632385e5898a2503fd70cf5fcae243f6480e8d64cee548ddb29156c7835f`.
+- Resolved the archive's actual `boot/dtb-5.10.0-odroid-arm64` symlink to `dtbs/5.10.0-odroid-arm64/rockchip/rk3566-odroid-m1s.dtb`; did not infer the selected DTB solely from the generic boot-script fallback filename.
+- Used retained Buildroot GCC 15.3.0 and the vendor tree's own DTC. The first configuration attempt exposed the vendor wrapper's missing `python` command. A local `python3 -m venv --without-pip tools` supplied that interpreter name without changing vendor sources or the host Python installation.
+- `olddefconfig` succeeded. `scripts/diffconfig` recorded compiler/assembler/linker capability changes versus the original GCC 9.4/binutils 2.34 configuration; therefore this is not an exact kernel build-environment reproduction.
+- Built `rockchip/rk3566-odroid-m1s.dtb`. Vendor DTC emitted one `i2c_bus_reg` warning for the disabled `/i2c@fe5b0000/touchscreen` node's missing `reg`; left source unchanged.
+- **Rebuilt DTB and captured working DTB are byte-identical:** `cmp` exited 0; both SHA-256 `869094bdb00ffb13278d2788a9c0e4c2d8493be575eaf10c9c48e393a64451e4`.
+
+Reproduction layout is under ignored `artifacts/kernel-reconstruction/`: source archive/tree, `boot/` baseline inputs, `output/` and `tools/`. After extracting the recorded inputs and copying the baseline config to `output/.config`, commands from the project root were:
+
+```sh
+python3 -m venv --without-pip artifacts/kernel-reconstruction/tools
+env PATH="$PWD/artifacts/kernel-reconstruction/tools/bin:/usr/bin:/bin" \
+  make -C artifacts/kernel-reconstruction/linux-72b282f7564db3b9436944b307b340fc2333a88e \
+  O=../output ARCH=arm64 \
+  CROSS_COMPILE=/home/agent/doggyballs/RockOS-Pi/buildroot-m1s-lite/output/host/bin/aarch64-buildroot-linux-gnu- \
+  olddefconfig
+env PATH="$PWD/artifacts/kernel-reconstruction/tools/bin:/usr/bin:/bin" \
+  make -C artifacts/kernel-reconstruction/linux-72b282f7564db3b9436944b307b340fc2333a88e \
+  O=../output ARCH=arm64 \
+  CROSS_COMPILE=/home/agent/doggyballs/RockOS-Pi/buildroot-m1s-lite/output/host/bin/aarch64-buildroot-linux-gnu- \
+  rockchip/rk3566-odroid-m1s.dtb
+cmp artifacts/kernel-reconstruction/boot/dtb-5.10.0-odroid-arm64 \
+  artifacts/kernel-reconstruction/output/arch/arm64/boot/dts/rockchip/rk3566-odroid-m1s.dtb
+```
+
+Source licensing: kernel `COPYING` specifies GPL-2.0 with Linux-syscall-note and applicable per-file licenses; board DTS specifies GPL-2.0+ OR MIT. This does not establish firmware-blob redistribution rights. No kernel Image was rebuilt or booted, no kernel features trimmed, and no reconstructed artifact installed. P21 remains partial: matching DTB reproduction is established, exact kernel binary/source attribution, original toolchain and firmware licensing remain open. P20 is blocked on the material rootfs build-route choice; privileged board deployment separately requires coordinated interactive sudo access. No screen or physical interaction was exercised in this read-only/source-build continuation.
