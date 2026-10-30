@@ -149,9 +149,10 @@ access and flushes/compares every image byte by readback. Failure or interruptio
 may leave an incomplete card: do not boot it. Bytes beyond the image length are
 not erased; this is not secure erasure.
 
-Actual privileged flashing/readback and native SD boot have **not** been
-exercised by the assistant. P05 tested recovery is still required before a
-coordinated board boot. No eMMC overwrite or fuse programming is authorized.
+The operator reported successful privileged flashing and byte-for-byte readback
+of all 2,298,478,592 image bytes. Native SD boot remains untested. P05 tested
+recovery is still required before a coordinated board boot. No eMMC overwrite
+or fuse programming is authorized.
 
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
