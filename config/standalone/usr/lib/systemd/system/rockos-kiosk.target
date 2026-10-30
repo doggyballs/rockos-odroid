@@ -1,0 +1,6 @@
+[Unit]
+Description=RockOS standalone candidate (no login fallback)
+Requires=basic.target
+After=basic.target
+Wants=rockos-kiosk-session.service
+AllowIsolate=yes

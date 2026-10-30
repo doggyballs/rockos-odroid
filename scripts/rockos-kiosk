@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Fixed-path standalone startup; never a browser-controlled privileged endpoint."""
+import fcntl
+import grp
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+PAYLOAD = Path('/run/rockos-chromium-payload')
+SEAT = Path('/run/rockos-chromium-seat')
+CONFIG = Path('/etc/rockos/display.json')
+LAUNCHER = Path('/usr/libexec/rockos-chromium')
+STAGE = 'dispatch'
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeError('precondition failed')
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == 0 and not info.st_mode & 0o022)
+
+
+def run(args):
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=10).stdout
+
+
+def mount(path):
+    entries = json.loads(run(['findmnt', '--json', '--target', path,
+                              '--output', 'TARGET,FSTYPE,OPTIONS']))['filesystems']
+    require(len(entries) == 1)
+    return entries[0]
+
+
+def display():
+    trusted(CONFIG)
+    config = json.loads(CONFIG.read_text())
+    require(config == {'connector': 'HDMI-A-1', 'mode': '1024x600', 'driver': 'rockchip-drm'})
+    connected = [p for p in Path('/sys/class/drm').glob('card*-*')
+                 if (p / 'status').exists() and (p / 'status').read_text().strip() == 'connected']
+    require(len(connected) == 1)
+    connector = connected[0]
+    match = re.fullmatch(r'(card[0-9]+)-HDMI-A-1', connector.name)
+    require(match is not None)
+    card = match.group(1)
+    require((Path('/sys/class/drm') / card / 'device/driver').resolve().name == config['driver'])
+    require(config['mode'] in (connector / 'modes').read_text().splitlines())
+    device = Path('/dev/dri') / card
+    require(stat.S_ISCHR(device.stat().st_mode))
+    return str(device)
+
+
+def prepare():
+    global STAGE
+    STAGE = 'installation'
+    for path in (Path('/'), Path('/etc'), Path('/etc/rockos'), Path('/usr'),
+                 Path('/usr/libexec')):
+        trusted(path, True)
+    for path in (LAUNCHER, Path('/usr/libexec/rockos-kiosk'), Path('/etc/rockos/profile')):
+        trusted(path)
+    for root_path in (Path('/usr'), Path('/etc')):
+        for directory, directories, files in os.walk(root_path, followlinks=False):
+            trusted(Path(directory), True)
+            for name in directories + files:
+                path = Path(directory) / name
+                if path.is_symlink():
+                    require(path.lstat().st_uid == 0)
+                else:
+                    trusted(path, path.is_dir())
+    profile = Path('/etc/rockos/profile').read_text().strip()
+    require(profile in ('standalone-development', 'standalone-production'))
+    STAGE = 'mount-policy'
+    root = mount('/')
+    require(root['target'] == '/' and 'ro' in root['options'].split(','))
+    for path in ('/usr', '/etc', '/opt'):
+        require('ro' in mount(path)['options'].split(','))
+    for path in ('/run', '/tmp', '/var', '/home', '/dev/shm'):
+        entry = mount(path)
+        require(entry['fstype'] == 'tmpfs' and 'rw' in entry['options'].split(',')
+                and any(x.startswith('size=') for x in entry['options'].split(',')))
+    mounts = json.loads(run(['findmnt', '--json', '--list', '--output', 'TARGET']))['filesystems']
+    require(not any(x['target'] == '/boot' or x['target'].startswith('/boot/') for x in mounts))
+    STAGE = 'persistence-policy'
+    require(len(Path('/proc/swaps').read_text().splitlines()) == 1)
+    require(Path('/proc/sys/kernel/core_pattern').read_text().strip() == '/dev/null')
+    require(Path('/proc/sys/fs/suid_dumpable').read_text().strip() == '0')
+    STAGE = 'network-policy'
+    for interface in Path('/sys/class/net').iterdir():
+        if interface.name != 'lo':
+            require(not int((interface / 'flags').read_text().strip(), 16) & 1)
+    for unit in ('rockos-dev-browser.service', 'rockos-chromium.service',
+                 'rockos-runtime-candidate.service'):
+        state = run(['systemctl', 'show', unit, '--property=ActiveState', '--value']).strip()
+        require(state not in ('active', 'activating', 'deactivating', 'reloading'))
+    STAGE = 'account-policy'
+    account = pwd.getpwnam('rockos-kiosk')
+    require(account.pw_uid != 0 and account.pw_gid == grp.getgrnam('rockos-kiosk').gr_gid
+            and account.pw_shell in ('/usr/sbin/nologin', '/sbin/nologin'))
+    shadow = [line.split(':') for line in Path('/etc/shadow').read_text().splitlines()
+              if line.startswith('rockos-kiosk:')]
+    require(len(shadow) == 1 and shadow[0][1].startswith(('!', '*')))
+    require(grp.getgrnam('video').gr_gid in os.getgrouplist(account.pw_name, account.pw_gid))
+    STAGE = 'application-integrity'
+    # Import only the installed immutable launcher. Its standalone-independent
+    # artifact check and actual browser path remain the single policy source.
+    loader = importlib.machinery.SourceFileLoader('rockos_chromium', str(LAUNCHER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    _, data = module.artifact()
+    STAGE = 'display'
+    device = display()
+    STAGE = 'session-preparation'
+    require(not PAYLOAD.exists() and not SEAT.exists())
+    # Cleanup only owns paths created by this preparation, never a refused
+    # concurrent qualification session's identically named directories.
+    marker = Path('/run/rockos-kiosk-owned')
+    require(not marker.exists())
+    marker.touch(mode=0o600, exist_ok=False)
+    PAYLOAD.mkdir(mode=0o755)
+    SEAT.mkdir(mode=0o700)
+    (PAYLOAD / 'entropylab.html').write_bytes(data)
+    (PAYLOAD / 'launcher').write_bytes(LAUNCHER.read_bytes())
+    (PAYLOAD / 'display.env').write_text('WLR_DRM_DEVICES=' + device + '\n')
+    for path in PAYLOAD.iterdir():
+        path.chmod(0o444)
+    if profile == 'standalone-development':
+        print('RockOS DEVELOPMENT — network-capable, public vectors only; unsuitable for real secrets.', flush=True)
+    else:
+        print('RockOS standalone-production candidate — NOT production certified; public vectors only.', flush=True)
+
+
+def ready():
+    # Runs in the broker mount namespace: /run is its private fixed directory.
+    path = Path('/run/seatd.sock')
+    for _ in range(50):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            time.sleep(0.1)
+            continue
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0)
+        os.chown(path, 0, grp.getgrnam('rockos-kiosk').gr_gid)
+        os.chmod(path, 0o660)
+        info = path.lstat()
+        require(info.st_gid == grp.getgrnam('rockos-kiosk').gr_gid and stat.S_IMODE(info.st_mode) == 0o660)
+        return
+    raise RuntimeError('broker unavailable')
+
+
+def output():
+    require(os.geteuid() == pwd.getpwnam('rockos-kiosk').pw_uid)
+    # Cage creates the Wayland display before starting this child. Select and
+    # verify the mode before allowing any unchanged application bytes to run.
+    outputs = json.loads(run(['/usr/bin/wlr-randr', '--json']))
+    require(len(outputs) == 1 and outputs[0]['name'] == 'HDMI-A-1')
+    run(['/usr/bin/wlr-randr', '--output', 'HDMI-A-1', '--on', '--mode', '1024x600', '--scale', '1', '--transform', 'normal'])
+    outputs = json.loads(run(['/usr/bin/wlr-randr', '--json']))
+    require(len(outputs) == 1 and outputs[0]['name'] == 'HDMI-A-1' and outputs[0]['enabled'])
+    current = [m for m in outputs[0]['modes'] if m.get('current')]
+    require(len(current) == 1 and current[0]['width'] == 1024 and current[0]['height'] == 600)
+    os.execv('/usr/bin/python3', ['/usr/bin/python3', '/opt/rockos-session/launcher', '_browser'])
+
+
+def cleanup():
+    # PID 1 orders this after the entire session and broker cgroups stop.
+    marker = Path('/run/rockos-kiosk-owned')
+    if not marker.exists():
+        return
+    trusted(marker)
+    for path in (PAYLOAD, SEAT):
+        if path.exists():
+            trusted(path, True)
+            shutil.rmtree(path)
+    marker.unlink()
+    print('RockOS session ended; volatile state discarded, not secure RAM erasure.', flush=True)
+
+
+def main():
+    global STAGE
+    require(len(sys.argv) == 2)
+    action = sys.argv[1]
+    require(action in ('prepare', 'ready', 'output', 'cleanup', 'failure'))
+    STAGE = action
+    if action == 'output':
+        output()
+        return
+    require(os.geteuid() == 0)
+    os.umask(0o022)
+    if action == 'failure':
+        print('RockOS startup/session failed. No automatic restart or shell. Power off; use trusted recovery.', flush=True)
+        return
+    if action == 'ready':
+        ready()
+        return
+    with open('/run/rockos-kiosk.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        {'prepare': prepare, 'cleanup': cleanup}[action]()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        # Never print exception strings, application data, subprocess output or
+        # browser-controlled environment values onto the status surface.
+        print('RockOS: ' + STAGE + ' failed; session refused.', file=sys.stderr, flush=True)
+        sys.exit(1)

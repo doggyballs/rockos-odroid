@@ -11,6 +11,11 @@
     "chromium", "cage", "seatd", "bubblewrap", "python3",
     "fonts-dejavu-core", "libgl1-mesa-dri"
   ],
+  "standalone_packages": [
+    "systemd=257.13-1~deb13u1", "systemd-sysv=257.13-1~deb13u1",
+    "udev=257.13-1~deb13u1", "kmod=34.2-2", "wlr-randr=0.4.1-1",
+    "libbpf1=1:1.5.0-3"
+  ],
   "repositories": [
     {"archive": "debian", "suite": "trixie"},
     {"archive": "debian-security", "suite": "trixie-security"}

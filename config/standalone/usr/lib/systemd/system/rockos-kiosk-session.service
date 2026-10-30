@@ -1,0 +1,44 @@
+[Unit]
+Description=RockOS unprivileged Cage and confined Chromium
+Requires=rockos-kiosk-prepare.service
+BindsTo=rockos-kiosk-seat.service
+After=rockos-kiosk-prepare.service rockos-kiosk-seat.service
+OnFailure=rockos-kiosk-failure.service
+
+[Service]
+Type=exec
+User=rockos-kiosk
+Group=rockos-kiosk
+SupplementaryGroups=video
+ExecStart=/usr/bin/cage -- /usr/libexec/rockos-kiosk output
+EnvironmentFile=/run/rockos-chromium-payload/display.env
+Environment=HOME=/run/rockos-chromium XDG_RUNTIME_DIR=/run/rockos-chromium
+Environment=WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 WLR_BACKENDS=drm,libinput LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
+RuntimeDirectory=rockos-chromium
+RuntimeDirectoryMode=0700
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M /run:rw,nosuid,nodev,size=128M
+BindReadOnlyPaths=/run/rockos-chromium-payload:/opt/rockos-session /run/rockos-chromium-seat/seatd.sock:/run/seatd.sock /run/udev:/run/udev
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=10
+Restart=no
+SystemCallFilter=~@reboot @swap @module @raw-io @clock
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+MemoryMax=900M
+TasksMax=256
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-input rw

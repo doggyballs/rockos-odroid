@@ -1,0 +1,16 @@
+[Unit]
+Description=RockOS sanitized failure status (no shell)
+After=rockos-kiosk-session.service rockos-kiosk-seat.service rockos-kiosk-prepare.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rockos-kiosk failure
+StandardOutput=journal+console
+StandardError=journal+console
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+Restart=no

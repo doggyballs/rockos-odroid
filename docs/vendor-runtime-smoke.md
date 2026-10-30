@@ -639,4 +639,41 @@ At the same transaction-result surface, a 30.053-second no-input window used 0.6
 
 The launcher confinement report still passed. End Session left browser and broker inactive/successful, with runtime state/socket absent. Cancelled the timer, stopped the input helper, restored Firefox and original core-handler bytes, verified all three development services and pinned installed/runtime HTML hashes, and removed the temporary rollback/helper state. No performance tuning or permanent runtime-policy change was made.
 
-Recorded the standalone startup design in [development-launcher.md](development-launcher.md#standalone-debian-startup-design). The retained package manifest confirms systemd/systemd-sysv 257.13 and libudev1 but no udev daemon/kmod; those device-management inputs must be added explicitly. Captured kernel config has required basic isolation/cgroup support but USB HID, dm-verity and SquashFS are modular. Running the packaged system manager as PID 1, matching modules/initramfs, explicit accounts/units/mounts and cold-boot recovery remain unqualified. This work produces measurements and a design, not a standalone image. P05 recovery remains a prerequisite before changing boot behavior; no eMMC overwrite or fuse programming is authorized.
+Recorded the standalone startup design in [development-launcher.md](development-launcher.md#standalone-debian-startup). The retained package manifest confirms systemd/systemd-sysv 257.13 and libudev1 but no udev daemon/kmod; those device-management inputs must be added explicitly. Captured kernel config has required basic isolation/cgroup support but USB HID, dm-verity and SquashFS are modular. Running the packaged system manager as PID 1, matching modules/initramfs, explicit accounts/units/mounts and cold-boot recovery remain unqualified. This work produces measurements and a design, not a standalone image. P05 recovery remains a prerequisite before changing boot behavior; no eMMC overwrite or fuse programming is authorized.
+
+### Standalone userspace implementation and PID-1 smoke — 2026-10-30
+
+Added explicit development/production builder profiles, packaged static kiosk units and fixed-path startup with no browser-controlled privileged endpoint. The host qualification launcher and upstream HTML remain unchanged. The builder captures policy inputs before bootstrapping, records their hashes and verifies their packaged ownership/modes/content before publication. Both profiles deny inherited host-service activation, lock all accounts, and provision no shell/SSH credentials.
+
+The initial 296-package development tar was separately hash-verified and extracted on the board without installing its units. Under the existing Ubuntu qualification harness, Chromium launched and its confinement report passed; the newly packaged `wlr-randr` set and read back HDMI-A-1 at 1024×600. Actual DRM scanout was captured and inspected. Stopped the candidate, restored Firefox and the saved core-handler bytes, verified the development services/application hashes, and removed temporary rollback state. This is native userspace/display-tool compatibility, not native standalone PID-1 acceptance.
+
+Full-system smoke uses isolated QEMU ARM64 `virt`, 2 GiB RAM, no NIC, a signed-snapshot Debian 6.12.113 kernel with matching modules, a disposable initramfs/ext4 disk and snapshot writes. This is not the ODROID kernel or a flashable board image. VM-only instrumentation adds an observer and a static `DevicePolicy=closed` probe; its preparation timeout is 120 seconds rather than the shipped 30 seconds. Emulation timing cannot qualify the board's startup deadline.
+
+The first boot failed: missing libbpf disabled systemd's BPF features, and preparation timed out. Explicitly pinned libbpf1 `1:1.5.0-3`; do not count configured device policy as enforcement evidence. A subsequent diagnostic fixture exposed its own group-writable helper directories and the inability to use `systemd-run` with the deliberately disabled system bus. Corrected fixture permissions and used a static probe rather than enabling a bus in the appliance.
+
+With that fixture corrected, systemd 257 ran as PID 1, preparation reached the expected missing-display rejection, the broker/session stayed inactive, and the sanitized failure status ran without a shell or restart. Read-only root, bounded tmpfs mounts, locked accounts, no swap, core pattern `/dev/null`, no TCP listeners and absent session payload/state were observed. Opening `/dev/vda` succeeded in the unrestricted root observer but failed with `EPERM` in the closed-device service. The initial diagnostic inserted the signed libbpf library into its disposable copy; final artifact qualification below must use the library actually packaged by the builder.
+
+Host systemd 255 syntax checking warned about the newer `run-lock.mount`; actual systemd 257 VM boot mounted it successfully. The host checker is not used as proof of the packaged manager's behavior.
+
+Final rebuilt artifacts each contain 297 packages and are 998,981,120 bytes:
+
+| Artifact under `artifacts/` | SHA-256 |
+| --- | --- |
+| `standalone-development-20261030-bpf.tar` | `7f804f1c8d8dcd25c8cbf49ee139fe5651fbe47ea000e64de696124333e455a3` |
+| `standalone-production-20261030-bpf.tar` | `f275fb7376547935c5dae1ce341f58ad260dcf10029e19bedd56ddc399f39afa` |
+
+Both builds completed signed-snapshot acquisition, packaged-input verification and ARM64 Chromium 156.0.8078.47, bubblewrap 0.12.0 and Python 3.13.5 execution smoke. Both manifests contain libbpf1 `1:1.5.0-3` and 141 masked units. Development packages `Storage=volatile`; production packages `Storage=none`.
+
+Final VM runs used the library from each published tar, with no injected replacement:
+
+| Profile / case | Observed result |
+| --- | --- |
+| Development / no matching display | `display failed; session refused`, `ROCKOS_VM_PASS=missing-display` |
+| Development / appended public HTML tamper marker | `application-integrity failed; session refused`, `ROCKOS_VM_PASS=tampered-html` |
+| Production candidate / no matching display | `display failed; session refused`, `ROCKOS_VM_PASS=missing-display` |
+
+All three observed read-only root, bounded volatile mounts, locked accounts, no swap, disabled core persistence, no TCP listeners, absent session state, inactive broker/browser and enforced raw-device denial with the unrestricted positive control. The production VM emitted a journald notification error during shutdown after PID 1 had begun termination; it still unmounted and powered off. No claim of warning-free boot is made.
+
+These negative boots do not exercise a successful standalone Cage/browser session, broker-crash cleanup, memory pressure, physical HDMI/touch, the shipped 30-second startup deadline, outbound networking with a NIC, or power-loss residue. Those remain native image gates. Temporary VM disks/helpers were discarded after recording results; published tars remain available.
+
+The next operator gate is P05: establish a tested recovery route before boot changes, then explicitly identify/authorize a known-good removable SD for the independent image. The board currently exposes only its 29.1-GiB eMMC, with the existing `/boot` and `/` mounted; all three Firefox development services remain active. The historical boot archive and first-16-MiB capture are not a full installation backup. No reboot, SD/eMMC flash, live boot-unit installation or fuse change was performed.

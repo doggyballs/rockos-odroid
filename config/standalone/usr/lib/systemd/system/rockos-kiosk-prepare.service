@@ -1,0 +1,24 @@
+[Unit]
+Description=RockOS fixed-path standalone preparation and cleanup
+After=local-fs.target systemd-udev-trigger.service systemd-sysctl.service
+Requires=systemd-udevd.service
+StopWhenUnneeded=yes
+OnFailure=rockos-kiosk-failure.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/rockos-kiosk prepare
+ExecStopPost=/usr/libexec/rockos-kiosk cleanup
+TimeoutStartSec=30
+TimeoutStopSec=15
+Restart=no
+UMask=0022
+LimitCORE=0
+StandardOutput=journal+console
+StandardError=journal+console
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

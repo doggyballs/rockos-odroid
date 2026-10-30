@@ -1,0 +1,9 @@
+# Boot/initramfs must mount the selected root read-only (enforced by preflight).
+# No root source is repeated here: the separately qualified boot assembly owns
+# its fresh root identifier. Do not remount a different /dev/root or old UUID.
+# No /boot, transfer-media, swap or automount entries are permitted.
+tmpfs /run tmpfs rw,nosuid,nodev,noexec,mode=0755,size=256M 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,mode=1777,size=128M 0 0
+tmpfs /var tmpfs rw,nosuid,nodev,noexec,mode=0755,size=128M 0 0
+tmpfs /home tmpfs rw,nosuid,nodev,noexec,mode=0755,size=16M 0 0
+tmpfs /dev/shm tmpfs rw,nosuid,nodev,noexec,mode=1777,size=64M 0 0

@@ -1,0 +1,37 @@
+[Unit]
+Description=RockOS dependency-owned device broker
+Requires=rockos-kiosk-prepare.service
+After=rockos-kiosk-prepare.service
+StopWhenUnneeded=yes
+OnFailure=rockos-kiosk-failure.service
+
+[Service]
+Type=exec
+ExecStart=/usr/sbin/seatd -l silent
+ExecStartPost=/usr/libexec/rockos-kiosk ready
+BindPaths=/run/rockos-chromium-seat:/run
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+UMask=0077
+KillMode=control-group
+TimeoutStartSec=10
+TimeoutStopSec=10
+Restart=no
+SystemCallFilter=~@reboot @swap @module @raw-io @clock
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_TTY_CONFIG CAP_DAC_OVERRIDE CAP_CHOWN
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-input rw
+DeviceAllow=char-tty rw

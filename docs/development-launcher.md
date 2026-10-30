@@ -71,15 +71,15 @@ sudo rockos-dev stop
 
 Stop removes `/run/rockos-dev/Xorg.log`; collect it before stopping when diagnosing a failure. Startup failure cleanup removes runtime files; service output remains in the system journal. This launcher does not modify the bootloader, kernel, DT overlays, default target or display-manager configuration. Vu8S needs separate hardware/configuration acceptance before using this launcher there.
 
-## Standalone Debian startup design
+## Standalone Debian startup
 
-Design only: no standalone units, boot activation or production filesystem policy are implemented by this section. The qualified `scripts/rockos-chromium` still uses Ubuntu's system manager and a separate runtime root. Its preflight deliberately rejects `/` as the runtime root; pointing it at `/` is not a supported conversion.
+Implemented in `scripts/rockos-kiosk`, `config/standalone/` and the builder's `standalone-development`/`standalone-production` profiles. These produce userspace tars, not complete boot images. The qualified `scripts/rockos-chromium` host launcher remains unchanged: it uses Ubuntu's system manager and a separate runtime root, and deliberately rejects `/` as that runtime root. The standalone units invoke its shared artifact/browser functions instead of bypassing that guard.
 
 ### Packaging and boot boundary
 
-Use one Debian root filesystem for PID 1 and the kiosk, not a second Ubuntu host or a nested copy of the Debian runtime. Reuse the qualified Chromium/bubblewrap and seatd/Cage confinement contracts when implementing static units. Keep the existing development launcher working until the standalone path passes native acceptance; do not weaken its separate-root guard to simulate that acceptance.
+The standalone profiles use one Debian root for PID 1 and the kiosk, with static preparation, seatd, Cage/session and failure-status units. The existing development launcher remains available while standalone native acceptance is pending.
 
-The retained 292-package manifest already includes systemd/systemd-sysv `257.13-1~deb13u1`, util-linux/mount `2.41.5-0+deb13u1`, and libudev1, but not the udev daemon or kmod. Presence of `/sbin/init` does not make this tar boot-ready. Explicitly pin the init/device-management packages in the standalone build profile, add udev and kmod, and audit package-enabled units rather than inheriting their defaults. D-Bus packages are present; this does not authorize exposing the system bus to Chromium.
+Standalone inputs explicitly pin systemd/systemd-sysv/udev `257.13-1~deb13u1`, kmod `34.2-2`, wlr-randr `0.4.1-1` and libbpf1 `1:1.5.0-3`. The first VM boot exposed missing libbpf: compiled-in BPF support alone did not enable cgroup device filtering. Package-owned services/sockets/timers are masked unless explicitly permitted; inherited enablement is removed. The system D-Bus service is disabled, including for the browser.
 
 Initial standalone development image: retain the coherent vendor kernel/DTB/firmware baseline as hashed development inputs, with matching modules and an image-specific initramfs/boot script. Do not run the vendor host's flash-kernel hooks or update its initramfs to assemble another image. Preserve the Waveshare `dwav_usb_mt` blacklist and USB-ID-specific `usbhid` quirk from [the display contract](hdmi-display.md) in the new root and initramfs. Use fresh filesystem identifiers; never copy the eMMC root UUID into the SD boot command line.
 
@@ -100,7 +100,7 @@ Session preparation/cleanup must be host-owned units outside the browser namespa
 
 - System executables, configuration, application and expected hashes: immutable during a session. Read-only mounting initially prevents ordinary writes but is not authenticated boot. D09 later authenticates the boot chain and root hash; dm-verity without an authenticated root hash is insufficient.
 - `/run`, `/tmp`, browser HOME/profile/downloads, caches and permitted logs: explicitly bounded RAM-backed storage. Enumerate other writable paths required by PID 1/udev; do not add a whole-root writable overlay to conceal missing policy.
-- Development profile: visibly marked, public vectors only, explicitly provisioned diagnostic access and no copied/default credentials. Production profile: no SSH server/debug login, host networking or arbitrary automount; authenticate updates outside application sessions.
+- Both current profiles lock all accounts, provide no diagnostic login or SSH server, and start no host network services. Development retains a bounded volatile journal and an explicit public-vectors/network-capable warning; production disables journal storage and is labelled an unqualified candidate. The external kernel and boot chain still require offline qualification. Neither profile implements authenticated updates.
 - Import/export media remain separate from system storage and absent from the browser until P43 supplies an explicit controlled interface. The successful volatile file-picker test does not implement removable-media access.
 
 ### Required acceptance before deployment

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Build a signed-snapshot ARM64 runtime tar; never install or flash it."""
+"""Build a signed-snapshot ARM64 userspace tar; never install, boot or flash it."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -14,6 +16,150 @@ import tempfile
 BASE = Path(__file__).resolve().parent.parent
 CONFIG = BASE / 'config/debian-runtime.json'
 PIN = BASE / 'config/entropylab-release.json'
+PROFILES = ('runtime', 'standalone-development', 'standalone-production')
+# Deny package-owned host daemons by default, including socket/timer activation.
+# This is intentionally not a general-purpose multi-user Debian installation.
+BOOT_UNITS = {
+    'systemd-journald.service', 'systemd-journald.socket',
+    'systemd-journald-dev-log.socket', 'systemd-journald-varlink@.socket',
+    'systemd-udevd.service', 'systemd-udevd-control.socket',
+    'systemd-udevd-kernel.socket', 'systemd-udev-trigger.service',
+    'systemd-modules-load.service', 'systemd-sysctl.service',
+    'systemd-remount-fs.service', 'systemd-tmpfiles-setup.service',
+    'systemd-tmpfiles-setup-dev.service', 'systemd-tmpfiles-setup-dev-early.service',
+    'systemd-tmpfiles-clean.service', 'systemd-tmpfiles-clean.timer',
+    'systemd-journal-flush.service', 'systemd-pcrphase-sysinit.service',
+    'systemd-halt.service', 'systemd-poweroff.service', 'systemd-reboot.service',
+    'systemd-kexec.service',
+}
+DISABLED_TARGETS = {
+    'swap.target', 'sleep.target', 'suspend.target', 'hibernate.target',
+    'hybrid-sleep.target', 'suspend-then-hibernate.target', 'getty.target',
+    'rescue.target', 'emergency.target', 'network.target', 'network-online.target',
+}
+
+
+def put(root, name, body, mode=0o644):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Never follow an inherited symlink while installing image policy.
+    path.unlink(missing_ok=True)
+    path.write_bytes(body if isinstance(body, bytes) else body.encode())
+    path.chmod(mode)
+    os.chown(path, 0, 0)
+
+
+def link(root, name, target):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    path.symlink_to(target)
+
+
+def standalone(root, profile):
+    overlay = BASE / 'config/standalone'
+    installed = {}
+    for source in sorted(overlay.rglob('*')):
+        if source.is_dir():
+            continue
+        name = source.relative_to(overlay).as_posix()
+        body = source.read_bytes()
+        put(root, name, body)
+        installed[name] = hashlib.sha256(body).hexdigest()
+    for name in ('rockos-kiosk', 'rockos-chromium'):
+        body = (BASE / 'scripts' / name).read_bytes()
+        destination = 'usr/libexec/' + name
+        put(root, destination, body, 0o755)
+        installed[destination] = hashlib.sha256(body).hexdigest()
+    if not (root / 'usr/lib/systemd/system/rockos-kiosk.target').is_file():
+        raise RuntimeError('Missing standalone startup target')
+    run(['chroot', str(root), '/usr/sbin/groupadd', '--system', 'rockos-kiosk'])
+    run(['chroot', str(root), '/usr/sbin/useradd', '--system', '--gid', 'rockos-kiosk',
+         '--groups', 'video', '--no-create-home', '--home-dir', '/nonexistent',
+         '--shell', '/usr/sbin/nologin', '--password', '!', 'rockos-kiosk'])
+    # Lock every packaged account, including root, and remove interactive shells.
+    for name in ('passwd', 'shadow', 'gshadow'):
+        rows = []
+        for line in (root / 'etc' / name).read_text().splitlines():
+            fields = line.split(':')
+            fields[1] = 'x' if name == 'passwd' else '!'
+            if name == 'passwd':
+                fields[-1] = '/usr/sbin/nologin'
+            rows.append(':'.join(fields))
+        put(root, 'etc/' + name, '\n'.join(rows) + '\n', 0o644 if name == 'passwd' else 0o600)
+    # Do not retain backup account databases containing earlier passwd fields.
+    for name in ('passwd-', 'shadow-', 'group-', 'gshadow-'):
+        (root / 'etc' / name).unlink(missing_ok=True)
+    put(root, 'etc/rockos/profile', profile + '\n')
+    development = profile == 'standalone-development'
+    warning = ('DEVELOPMENT: public vectors only; network-capable kernel, no diagnostic login provisioned.'
+               if development else 'PRODUCTION CANDIDATE: unqualified; not certified for real secrets.')
+    put(root, 'etc/issue', warning + '\n')
+    put(root, 'etc/motd', warning + '\n')
+    put(root, 'etc/hostname', 'rockos\n')
+    put(root, 'etc/machine-id', b'')
+    link(root, 'var/lib/dbus/machine-id', '/etc/machine-id')
+    (root / 'var/lib/systemd/random-seed').unlink(missing_ok=True)
+    put(root, 'etc/systemd/journald.conf.d/rockos.conf',
+        '[Journal]\nStorage=' + ('volatile' if development else 'none') +
+        '\nRuntimeMaxUse=16M\nRuntimeKeepFree=32M\nRuntimeMaxFileSize=4M\n'
+        'ForwardToSyslog=no\nForwardToKMsg=no\nForwardToConsole=no\n'
+        'ForwardToWall=no\nRateLimitIntervalSec=30s\nRateLimitBurst=200\n')
+    # Remove inherited enablement; the explicit target and essential static
+    # sysinit dependencies, rather than package postinst defaults, own startup.
+    inherited = []
+    system = root / 'etc/systemd/system'
+    system.mkdir(parents=True, exist_ok=True)
+    for path in sorted(system.rglob('*')):
+        if path.is_symlink() and path.parent.name.endswith(('.wants', '.requires')):
+            inherited.append({'unit': path.relative_to(system).as_posix(),
+                              'target': os.readlink(path)})
+            path.unlink()
+    masked = set(DISABLED_TARGETS)
+    for directory in (root / 'usr/lib/systemd/system', system):
+        for path in directory.iterdir():
+            if path.name.endswith(('.service', '.socket', '.timer', '.path', '.automount', '.swap')):
+                if path.name not in BOOT_UNITS and not path.name.startswith('rockos-'):
+                    masked.add(path.name)
+    # Cover generator-instantiated/debug services even if absent in this snapshot.
+    masked.update(('getty@.service', 'serial-getty@.service', 'console-getty.service',
+                   'container-getty@.service', 'debug-shell.service', 'rescue.service',
+                   'emergency.service', 'sshd.service', 'ssh.service', 'ssh.socket',
+                   'seatd.service', 'systemd-hibernate-resume.service'))
+    for name in sorted(masked):
+        link(root, 'etc/systemd/system/' + name, '/dev/null')
+    link(root, 'etc/systemd/system/default.target', '/usr/lib/systemd/system/rockos-kiosk.target')
+    enabled = {
+        'sysinit.target': ('systemd-udev-trigger.service', 'systemd-modules-load.service',
+                           'systemd-sysctl.service', 'systemd-tmpfiles-setup.service',
+                           'systemd-tmpfiles-setup-dev.service'),
+        'sockets.target': ('systemd-udevd-control.socket', 'systemd-udevd-kernel.socket',
+                           'systemd-journald.socket', 'systemd-journald-dev-log.socket'),
+    }
+    for target, names in enabled.items():
+        for name in names:
+            if not (root / 'usr/lib/systemd/system' / name).is_file():
+                raise RuntimeError('Missing essential boot unit: ' + name)
+            link(root, 'etc/systemd/system/' + target + '.wants/' + name,
+                 '/usr/lib/systemd/system/' + name)
+    # Prevent boot-time unit synthesis from legacy init scripts, kernel debug
+    # switches, discovered partitions, resume=, or arbitrary encrypted volumes.
+    generators = ('systemd-getty-generator', 'systemd-debug-generator',
+                  'systemd-gpt-auto-generator', 'systemd-hibernate-resume-generator',
+                  'systemd-cryptsetup-generator', 'systemd-sysv-generator')
+    for name in generators:
+        link(root, 'etc/systemd/system-generators/' + name, '/dev/null')
+    return {'installed_input_sha256': installed, 'masked_units': sorted(masked),
+            'removed_enablement': inherited, 'enabled_units': enabled,
+            'disabled_generators': list(generators),
+            'diagnostics': 'bounded volatile journal' if development else 'sanitized console status only',
+            'network': 'No host network services or credentials; network-capable external kernel',
+            'machine_identity': 'Empty machine-id; PID 1 generates volatile identity on read-only root',
+            'root_source': 'Boot-selected root mounted read-only; fstab deliberately does not override its source',
+            'external_inputs_required': ['Kernel, matching modules, DTB and firmware with independent hashes/provenance',
+                                         'Image-specific initramfs carrying touch and read-only/offline policy',
+                                         'Bootloader, fresh filesystem identifiers and boot parameters; no network or resume'],
+            'qualification': 'Unqualified standalone userspace candidate; not a complete disk image'}
 
 
 def run(args):
@@ -21,13 +167,17 @@ def run(args):
 
 
 def verified_html(path, pin):
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', pin['release']):
+        raise RuntimeError('Invalid pinned release identifier')
+    if not re.fullmatch(r'[0-9a-f]{64}', pin['html_sha256']):
+        raise RuntimeError('Invalid pinned HTML digest')
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != pin['html_sha256']:
         raise RuntimeError('HTML does not match the pinned upstream release')
     return data
 
 
-def customize(root, html):
+def customize(root, html, profile):
     config = json.loads(CONFIG.read_text())
     pin = json.loads(PIN.read_text())
     data = verified_html(html, pin)
@@ -36,6 +186,12 @@ def customize(root, html):
     (destination / 'entropylab.html').write_bytes(data)
     (destination / 'entropylab.html').chmod(0o444)
     (root / 'opt/rockos-dev/release.json').write_text(PIN.read_text())
+    if profile != 'runtime':
+        for directory in (root / 'opt', root / 'opt/rockos-dev',
+                          root / 'opt/rockos-dev/releases', destination):
+            directory.chmod(0o755)
+            os.chown(directory, 0, 0)
+        (root / 'opt/rockos-dev/release.json').chmod(0o444)
     versions = run(['chroot', str(root), '/usr/bin/dpkg-query', '-W',
                     '-f=${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n'])
     packages = [dict(zip(('package', 'version', 'architecture', 'source', 'source_version'),
@@ -45,6 +201,16 @@ def customize(root, html):
     present = {p['package'].split(':')[0] for p in packages}
     if present & forbidden:
         raise RuntimeError('Unexpected host-service packages: ' + str(present & forbidden))
+    if profile != 'runtime':
+        forbidden_boot = {'flash-kernel', 'initramfs-tools', 'initramfs-tools-core',
+                          'dracut', 'grub-common', 'sudo', 'openssh-client', 'dropbear-bin'}
+        if present & forbidden_boot or any(name.startswith('linux-image-') for name in present):
+            raise RuntimeError('Unexpected boot/privilege package in standalone userspace')
+        versions_by_name = {p['package'].split(':')[0]: p['version'] for p in packages}
+        for requirement in config['standalone_packages']:
+            name, version = requirement.split('=', 1)
+            if versions_by_name.get(name) != version:
+                raise RuntimeError('Standalone package pin mismatch: ' + requirement)
     smoke = {}
     for command in (['/usr/bin/chromium', '--version'],
                     ['/usr/bin/bwrap', '--version'], ['/usr/bin/python3', '--version']):
@@ -60,6 +226,7 @@ def customize(root, html):
     for name in ('etc/resolv.conf', 'etc/hostname', 'etc/machine-id', 'var/lib/dbus/machine-id'):
         (root / name).unlink(missing_ok=True)
     report = root / 'usr/share/rockos'
+    policy = standalone(root, profile) if profile != 'runtime' else None
     report.mkdir(parents=True)
     manifest = {
         'schema_version': 1, 'runtime': config, 'application': pin,
@@ -71,24 +238,37 @@ def customize(root, html):
                         'Snapshot signature checking enabled; historical expiry checking disabled',
                         'Package manifest is not a complete licensing/source distribution'],
     }
+    manifest['profile'] = profile
+    if policy is not None:
+        manifest['standalone_policy'] = policy
+        manifest['limitations'][1] = 'Userspace rootfs tar only: no kernel/modules, DTB, firmware, initramfs or bootloader'
+        manifest['limitations'] += [
+            'Neither standalone profile is production-certified or qualified under systemd 257 PID 1',
+            'Read-only root is not authenticated boot; offline and persistence gates require native qualification',
+            'No SSH, debug login or transfer-media integration; development diagnostics are volatile console/journal only',
+            'Root must already be read-only; boot assembly must forbid initramfs networking, swap and resume',
+            'Machine identity and all /var state are volatile; dpkg database is available in the tar, not the running tmpfs',
+        ]
     (report / 'runtime-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
 
 def assemble(args, staging):
     config = json.loads((staging / 'config/debian-runtime.json').read_text())
     pin = json.loads((staging / 'config/entropylab-release.json').read_text())
-    output = args.output.resolve()
-    if output.exists():
+    output = args.output.absolute()
+    if os.path.lexists(output):
         raise RuntimeError('Refusing to replace existing output: ' + str(output))
     output.parent.mkdir(parents=True, exist_ok=True)
     hook = shlex.join(['/usr/bin/python3', str(staging / 'scripts/build-debian-runtime'), '_customize'])
     hook += ' "$1" ' + shlex.quote(str(staging / 'entropylab.html'))
+    hook += ' --profile=' + args.profile
+    packages = config['packages'] + (config['standalone_packages'] if args.profile != 'runtime' else [])
     command = ['mmdebstrap', '--mode=' + args.mode, '--format=tar',
                '--architectures=' + config['architecture'], '--variant=' + config['variant'],
                '--keyring=' + str(staging / 'archive-keyring.gpg'),
                '--aptopt=Acquire::Languages "none"',
                '--aptopt=APT::Install-Recommends "false"',
-               '--include=' + ','.join(config['packages']), '--customize-hook=' + hook,
+               '--include=' + ','.join(packages), '--customize-hook=' + hook,
                config['suite'], '-']
     command += ['deb [check-valid-until=no] https://snapshot.debian.org/archive/' +
                 repo['archive'] + '/' + config['snapshot'] + '/ ' + repo['suite'] +
@@ -105,6 +285,15 @@ def assemble(args, staging):
             if hashlib.sha256(packaged).hexdigest() != pin['html_sha256']:
                 raise RuntimeError('Packaged HTML failed post-build verification')
             manifest = json.load(archive.extractfile('./usr/share/rockos/runtime-manifest.json'))
+            if manifest['profile'] != args.profile:
+                raise RuntimeError('Packaged profile mismatch')
+            for name, digest in manifest.get('standalone_policy', {}).get('installed_input_sha256', {}).items():
+                member = archive.getmember('./' + name)
+                if not member.isfile() or member.uid != 0 or member.gid != 0:
+                    raise RuntimeError('Unsafe packaged standalone input: ' + name)
+                expected_mode = 0o755 if name.startswith('usr/libexec/') else 0o644
+                if member.mode != expected_mode or hashlib.sha256(archive.extractfile(member).read()).hexdigest() != digest:
+                    raise RuntimeError('Packaged standalone input differs: ' + name)
         os.chmod(temporary.name, 0o644)
         os.link(temporary.name, output)
     with output.open('rb') as stream:
@@ -112,13 +301,17 @@ def assemble(args, staging):
     print(json.dumps({'artifact': str(output), 'sha256': digest,
                       'packages': len(manifest['packages']),
                       'execution_smoke': manifest['execution_smoke'],
-                      'qualification': config['qualification']}, indent=2))
+                      'profile': args.profile,
+                      'qualification': (config['qualification'] if args.profile == 'runtime'
+                                        else manifest['standalone_policy']['qualification'])}, indent=2))
 
 
 def build(args):
     config = json.loads(CONFIG.read_text())
     pin = json.loads(PIN.read_text())
     data = verified_html(args.html, pin)
+    if os.path.lexists(args.output):
+        raise RuntimeError('Refusing to replace existing output: ' + str(args.output))
     builder_version = run(['mmdebstrap', '--version'])
     if builder_version != config['mmdebstrap_version']:
         raise RuntimeError('Bootstrap version differs from configured pin')
@@ -137,10 +330,27 @@ def build(args):
             'entropylab.html': data,
             'archive-keyring.gpg': keyring,
         }
+        if args.profile != 'runtime':
+            overlay = BASE / 'config/standalone'
+            if not overlay.is_dir() or overlay.is_symlink():
+                raise RuntimeError('Missing or unsafe standalone overlay')
+            for path in sorted(overlay.rglob('*')):
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise RuntimeError('Standalone inputs must be regular files: ' + str(path))
+                inputs[path.relative_to(BASE).as_posix()] = path.read_bytes()
+            for name in ('rockos-kiosk', 'rockos-chromium'):
+                path = BASE / 'scripts' / name
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise RuntimeError('Startup script must be a regular file: ' + name)
+                inputs['scripts/' + name] = path.read_bytes()
         provenance = {
             'mmdebstrap': builder_version,
             'qemu': run(['qemu-aarch64-static', '--version']),
             'python': sys.version,
+            'profile': args.profile,
             'input_sha256': {name: hashlib.sha256(body).hexdigest() for name, body in inputs.items()},
         }
         inputs['config/build-inputs.json'] = (json.dumps(provenance, indent=2) + '\n').encode()
@@ -161,14 +371,16 @@ def main():
     public.add_argument('--output', type=Path, required=True)
     public.add_argument('--mode', choices=('unshare', 'root'), default='unshare')
     public.add_argument('--keyring', type=Path, default=Path('/usr/share/keyrings/debian-archive-keyring.gpg'))
+    public.add_argument('--profile', choices=PROFILES, default='runtime')
     internal = commands.add_parser('_customize')
     internal.add_argument('root', type=Path)
     internal.add_argument('html', type=Path)
+    internal.add_argument('--profile', choices=PROFILES, default='runtime')
     args = parser.parse_args()
     if args.command == 'build':
         build(args)
     else:
-        customize(args.root, args.html)
+        customize(args.root, args.html, args.profile)
 
 
 if __name__ == '__main__':
