@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Assemble a local development SD image; never open or flash a block device."""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+import zlib
+
+BASE = Path(__file__).resolve().parent.parent
+MIB = 1024 * 1024
+BOOT_OFFSET = 16 * MIB
+BOOT_SIZE = 128 * MIB
+ROOT_OFFSET = BOOT_OFFSET + BOOT_SIZE
+ROOT_SIZE = 2048 * MIB
+KERNEL = '5.10.0-odroid-arm64'
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, check=True, **kwargs)
+
+
+def cpio_entry(name, body, mode, inode, rdevminor=0):
+    # Linux newc; no host device-node creation or root privilege required.
+    name = name.encode() + b'\0'
+    fields = (inode, mode, 0, 0, 1, 0, len(body), 0, 0,
+              5 if rdevminor else 0, rdevminor, len(name), 0)
+    header = b'070701' + b''.join(f'{value:08x}'.encode() for value in fields)
+    prefix = header + name
+    return prefix + b'\0' * (-len(prefix) % 4) + body + b'\0' * (-len(body) % 4)
+
+
+def initramfs(inputs, captured, root_uuid):
+    records = []
+    def add(name, body=b'', mode=stat.S_IFREG | 0o644, minor=0):
+        records.append(cpio_entry(name, body, mode, len(records) + 1, minor))
+    for directory in ('bin', 'dev', 'proc', 'sys', 'run', 'newroot', 'etc', 'etc/modprobe.d'):
+        add(directory, mode=stat.S_IFDIR | 0o755)
+    add('dev/console', mode=stat.S_IFCHR | 0o600, minor=1)
+    add('bin/busybox', inputs['busybox'].read_bytes(), stat.S_IFREG | 0o755)
+    for applet in ('sh', 'mount', 'insmod', 'cat', 'findfs', 'sleep', 'switch_root'):
+        add('bin/' + applet, b'busybox', stat.S_IFLNK | 0o777)
+    add('init', (BASE / 'config/sd/init').read_bytes(), stat.S_IFREG | 0o755)
+    add('root-uuid', (root_uuid + '\n').encode())
+    add('hid-multitouch.ko', (captured / 'lib/modules' / KERNEL /
+                            'kernel/drivers/hid/hid-multitouch.ko').read_bytes())
+    add('usbhid.ko', (captured / 'lib/modules' / KERNEL /
+                   'kernel/drivers/hid/usbhid/usbhid.ko').read_bytes())
+    add('etc/modprobe.d/rockos-waveshare-touch.conf',
+        (BASE / 'config/standalone/etc/modprobe.d/rockos-waveshare-touch.conf').read_bytes())
+    add('TRAILER!!!')
+    return gzip.compress(b''.join(records), mtime=0)
+
+
+def boot_script(root_uuid):
+    # The vendor distro boot command supplies devtype/devnum. Only that SD is used.
+    text = f'''echo "RockOS DEVELOPMENT: public vectors only; unqualified SD image"
+if test "${{devtype}}" = "mmc"; then
+    setenv bootargs "root=UUID={root_uuid} ro rootwait console=ttyFIQ0,1500000 console=tty1 earlycon=uart8250,mmio32,0xfe660000 pci=nomsi net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all module_blacklist=dwav_usb_mt fsck.mode=skip panic=0"
+    if load mmc ${{devnum}}:1 ${{kernel_addr_r}} /Image; then
+        if load mmc ${{devnum}}:1 ${{fdt_addr_r}} /rk3566-odroid-m1s.dtb; then
+            if load mmc ${{devnum}}:1 ${{ramdisk_addr_r}} /initrd.img; then
+                booti ${{kernel_addr_r}} ${{ramdisk_addr_r}}:${{filesize}} ${{fdt_addr_r}}
+            fi
+        fi
+    fi
+fi
+echo "RockOS boot failed. No script fallback. Power off and remove SD."
+while true; do sleep 60; done
+'''
+    body = struct.pack('>II', len(text.encode()), 0) + text.encode()
+    # Standard legacy U-Boot script image: Linux / ARM64 / script / no compression.
+    header = struct.pack('>7I4B32s', 0x27051956, 0, 0, len(body), 0, 0,
+                         zlib.crc32(body), 5, 22, 6, 0, b'RockOS development SD')
+    crc = zlib.crc32(header)
+    header = header[:4] + struct.pack('>I', crc) + header[8:]
+    return text, header + body
+
+
+def extract(archive, root):
+    # Only exact hash-pinned archives enter this function; retain numeric ownership.
+    with tarfile.open(archive) as tar:
+        for item in tar:
+            path = Path(item.name)
+            require(not path.is_absolute() and '..' not in path.parts,
+                    'Unsafe archive member path')
+    run(['tar', '-xf', str(archive), '-C', str(root), '--numeric-owner', '--exclude=./dev/*'])
+
+
+def copy_region(source, destination, offset):
+    with source.open('rb') as stream:
+        destination.seek(offset)
+        shutil.copyfileobj(stream, destination, 4 * MIB)
+
+
+def assemble(args):
+    os.umask(0o022)
+    require(os.environ.get('FAKEROOTKEY'), 'Run this builder through fakeroot, not sudo')
+    output = args.output.absolute()
+    require(not os.path.lexists(output), 'Refusing to replace existing output')
+    require(not os.path.lexists(str(output) + '.json'), 'Manifest output already exists')
+    require(output.parent.is_dir(), 'Output parent directory must already exist')
+    config = json.loads((BASE / 'config/sd-inputs.json').read_text())
+    inputs = {}
+    for name, entry in config['inputs'].items():
+        path = (args.inputs / entry['filename']).absolute()
+        require(stat.S_ISREG(path.lstat().st_mode), 'Input is not a regular file: ' + name)
+        require(digest(path) == entry['sha256'], 'Input hash mismatch: ' + name)
+        inputs[name] = path
+    with tarfile.open(inputs['runtime']) as tar:
+        runtime = json.load(tar.extractfile('./usr/share/rockos/runtime-manifest.json'))
+        require(runtime['profile'] == 'standalone-development', 'Development profile required')
+    root_uuid, boot_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+    disk_id = uuid.uuid4().int & 0xffffffff or 1
+    with tempfile.TemporaryDirectory(prefix='rockos-sd-', dir=output.parent) as directory:
+        work = Path(directory)
+        root, boot, captured = (work / name for name in ('root', 'boot', 'captured'))
+        for path in (root, boot, captured):
+            path.mkdir(mode=0o755)
+        extract(inputs['runtime'], root)
+        extract(inputs['kernel_modules'], captured)
+        shutil.copytree(captured / 'lib/modules', root / 'usr/lib/modules', symlinks=True,
+                        dirs_exist_ok=True)
+        for link in (root / 'usr/lib/modules' / KERNEL).iterdir():
+            if link.name in ('build', 'source') and link.is_symlink():
+                link.unlink()
+        run(['depmod', '-b', str(root), KERNEL])
+        (root / 'etc/rockos/boot-root-uuid').write_text(root_uuid + '\n')
+        for name in ('proc', 'sys', 'dev', 'run', 'boot'):
+            (root / name).mkdir(mode=0o755, exist_ok=True)
+        compressed_kernel = captured / 'boot' / ('vmlinuz-' + KERNEL)
+        with gzip.open(compressed_kernel, 'rb') as source, (boot / 'Image').open('wb') as target:
+            shutil.copyfileobj(source, target)
+        with (boot / 'Image').open('rb') as kernel:
+            kernel.seek(56)
+            require(kernel.read(4) == b'ARM\x64', 'Not an ARM64 kernel Image')
+        dtb = captured / 'boot/dtbs' / KERNEL / 'rockchip/rk3566-odroid-m1s.dtb'
+        shutil.copyfile(dtb, boot / 'rk3566-odroid-m1s.dtb')
+        (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid))
+        text, script = boot_script(root_uuid)
+        (boot / 'boot.cmd').write_text(text)
+        (boot / 'boot.scr').write_bytes(script)
+        bootfs, rootfs = work / 'boot.ext2', work / 'root.ext4'
+        run(['mke2fs', '-q', '-F', '-t', 'ext2', '-b', '4096', '-L', 'ROCKOS_BOOT',
+             '-U', boot_uuid, '-d', str(boot), str(bootfs), str(BOOT_SIZE // 4096)])
+        run(['mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096', '-L', 'ROCKOS_ROOT',
+             '-O', '^orphan_file,^metadata_csum_seed', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+             '-U', root_uuid, '-d', str(root), str(rootfs), str(ROOT_SIZE // 4096)])
+        for filesystem in (bootfs, rootfs):
+            run(['e2fsck', '-fn', str(filesystem)], stdout=subprocess.DEVNULL)
+        mbr = bytearray(512)
+        struct.pack_into('<I', mbr, 440, disk_id)
+        for index, (offset, length) in enumerate(((BOOT_OFFSET, BOOT_SIZE), (ROOT_OFFSET, ROOT_SIZE))):
+            mbr[446 + index * 16:462 + index * 16] = struct.pack(
+                '<B3sB3sII', 0x80 if index == 0 else 0, b'\xfe\xff\xff', 0x83,
+                b'\xfe\xff\xff', offset // 512, length // 512)
+        mbr[510:512] = b'\x55\xaa'
+        image = work / 'sd.img'
+        with image.open('w+b') as target:
+            target.truncate(ROOT_OFFSET + ROOT_SIZE)
+            target.write(mbr)
+            with inputs['firmware_prefix'].open('rb') as source:
+                for region in config['firmware_regions']:
+                    start, length = region['offset'], region['length']
+                    require(start >= 512 and start + length <= BOOT_OFFSET, 'Firmware overlaps partition table/filesystems')
+                    source.seek(start)
+                    data = source.read(length)
+                    require(len(data) == length, 'Truncated firmware input')
+                    require(hashlib.sha256(data).hexdigest() == region['sha256'], 'Firmware region hash mismatch')
+                    target.seek(start)
+                    target.write(data)
+            copy_region(bootfs, target, BOOT_OFFSET)
+            copy_region(rootfs, target, ROOT_OFFSET)
+            target.flush()
+            os.fsync(target.fileno())
+        report = {'schema_version': 1, 'qualification': 'UNQUALIFIED development SD image; native boot and recovery gates remain open',
+                  'bytes': image.stat().st_size, 'sha256': digest(image), 'root_uuid': root_uuid,
+                  'boot_uuid': boot_uuid, 'mbr_disk_id': f'{disk_id:08x}', 'kernel_release': KERNEL,
+                  'inputs': config, 'runtime_profile': runtime['profile'],
+                  'partitions': [{'offset': BOOT_OFFSET, 'bytes': BOOT_SIZE, 'fstype': 'ext2'},
+                                 {'offset': ROOT_OFFSET, 'bytes': ROOT_SIZE, 'fstype': 'ext4'}],
+                  'boot_files_sha256': {p.name: digest(p) for p in boot.iterdir()},
+                  'builder_sha256': digest(Path(__file__)), 'init_sha256': digest(BASE / 'config/sd/init'),
+                  'limitations': ['Captured vendor firmware is not source-reproduced or redistribution-qualified',
+                                  'Pre-script vendor firmware fallback is not constrained by this image',
+                                  'No native SD boot, successful standalone UI/lifecycle, offline or power-loss qualification',
+                                  'Not a full backup of the working eMMC; do not flash eMMC or program fuses']}
+        manifest = work / 'manifest.json'
+        manifest.write_text(json.dumps(report, indent=2) + '\n')
+        os.chmod(image, 0o644)
+        os.link(manifest, str(output) + '.json')
+        try:
+            os.link(image, output)
+        except BaseException:
+            Path(str(output) + '.json').unlink()
+            raise
+    print(json.dumps({'image': str(output), 'sha256': report['sha256'], 'bytes': report['bytes'],
+                      'qualification': report['qualification']}, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inputs', type=Path, required=True, help='Directory containing exact pinned input files')
+    parser.add_argument('--output', type=Path, required=True, help='New regular disk-image file')
+    assemble(parser.parse_args())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
+        print('build-sd-image:', error, file=sys.stderr)
+        sys.exit(1)

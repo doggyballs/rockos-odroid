@@ -85,6 +85,8 @@ Initial standalone development image: retain the coherent vendor kernel/DTB/firm
 
 Captured kernel configuration supports namespaces, seccomp, tmpfs, memory/PID cgroups and cgroup BPF. `hid_multitouch`, `usbhid`, device mapper, dm-verity and SquashFS are modules. The image must supply/load matching modules at the required boot stage; config symbols alone do not prove they are available. The qualified host uses systemd 245/cgroup v1, whereas the packaged init is systemd 257: cgroup hierarchy, device filtering, limits and cleanup must be requalified with the latter actually running as PID 1.
 
+`scripts/build-sd-image` now implements this assembly boundary for the development profile: pinned captured inputs, a fresh MBR/ext2 boot/ext4 root layout, image-specific legacy U-Boot script and minimal BusyBox initramfs. The latter rejects non-removable/non-MMC roots, loads both touch modules, mounts `ro,noload` and switches to `/sbin/init`; it does not modify the vendor installation. See [build/flash instructions](../README.md#complete-experimental-sd-image) and [artifact evidence](vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30). This is an experimental boot candidate, not native acceptance: the captured firmware can still fall back before our script, and standalone systemd/display/browser behavior remains unqualified on the board.
+
 ### Startup and ownership
 
 1. PID 1 mounts the intended system root read-only, establishes `/run` and other designated volatile mounts, starts udev, loads required modules and applies the touch binding. Keep `/boot` unmounted during ordinary appliance use. Production has no swap/hibernation, persistent crash collector or persistent journal; establish the core-dump policy before starting the kiosk.

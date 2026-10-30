@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "qualification": "Local development only; captured working eMMC firmware is not yet SD-boot-qualified or approved for redistribution",
+  "inputs": {
+    "runtime": {
+      "filename": "standalone-development.tar",
+      "sha256": "7f804f1c8d8dcd25c8cbf49ee139fe5651fbe47ea000e64de696124333e455a3",
+      "source": "Pinned signed-snapshot Debian standalone-development build; see vendor-runtime-smoke.md"
+    },
+    "kernel_modules": {
+      "filename": "working-kernel-modules.tgz",
+      "sha256": "9c535f6825fe75c1930e3aeafecdb9abee176cdee9bbc48a371ba63146424f4b",
+      "source": "Read-only capture from working ODROID: boot/vmlinuz, boot/config, boot/dtbs and lib/modules for 5.10.0-odroid-arm64, build 5.10.198-202504021340~focal"
+    },
+    "busybox": {
+      "filename": "busybox-arm64",
+      "sha256": "7d93682be37cf6ed46699f6fff546b80bf133cf8ec342c2d04bc23387f78bc34",
+      "source": "ARM64 busybox-static from retained signed Debian snapshot VM kernel fixture"
+    },
+    "firmware_prefix": {
+      "filename": "vendor-prefix.bin",
+      "sha256": "c742b899b623fca243322f47bd2d41a00e2b68b26c0a265aa3d72e2417cac447",
+      "source": "Historical working eMMC first16MiB capture; only pre-filesystem firmware region is copied, never its partition table or filesystem"
+    }
+  },
+  "firmware_regions": [
+    {
+      "offset": 32768,
+      "length": 3112960,
+      "sha256": "7a5c1cd0f556a26097f4fc737529e84e1b38c3806152aa6a5a2626941b790263",
+      "evidence": "RKNS ID block at32KiB; vendor SPL2017.09-g1e8c8a69135; FIT at1MiB containing U-Boot, ATF and OP-TEE with configuration rk3566-odroid-m1s. Original MBR boot partition starts3MiB; copy stops before it. Vendor firmware fallback before boot.scr is unqualified."
+    }
+  ]
+}

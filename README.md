@@ -92,6 +92,67 @@ See [standalone startup](docs/development-launcher.md#standalone-debian-startup)
 for policy and native acceptance gates. Do not extract these over the working
 Ubuntu installation or flash the tar as a disk image.
 
+### Complete experimental SD image
+
+`scripts/build-sd-image` now assembles a **complete, native-boot-unqualified
+development disk image**, not just a userspace tar. It never opens a block
+device. Run through fakeroot, not sudo:
+
+```sh
+fakeroot -- python3 scripts/build-sd-image \
+  --inputs artifacts/sd-vendor-inputs \
+  --output artifacts/rockos-m1s-development-sd-20261030.img
+```
+
+The input directory must contain the exact files/hashes in
+`config/sd-inputs.json`: standalone-development userspace, public working-board
+kernel/modules/DTB capture, static ARM64 BusyBox and the historical eMMC prefix.
+Captured inputs are local qualification material, not a published firmware
+release or a full recovery backup. Existing output is refused. Each build gets
+fresh filesystem UUIDs and a new MBR disk ID; byte reproducibility is not claimed.
+
+The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
+Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
+the old MBR, boot filesystem and eMMC root UUID are not copied. The initramfs
+accepts only its new UUID on a removable MMC partition, mounts it `ro,noload`,
+loads the matching touchscreen modules/quirk and starts the packaged PID 1.
+There is no initramfs shell, network setup, filesystem repair or alternate root.
+Vendor firmware fallback **before** our boot script remains unconstrained.
+
+The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
+`dc10e643071da7e13c0c52d5f5424bf6c7606d62621e5e07c38b4e18ebccd57b`.
+Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
+qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
+
+### Guarded removable-SD flashing
+
+The following identity was observed for the operator-authorized spare card;
+it is not a universal device name. Re-identify it after reconnecting hardware.
+Reader serial is not unique card identity. Disable automounters and do not
+exchange media during the operation.
+
+```sh
+python3 scripts/flash-sd \
+  --image artifacts/rockos-m1s-development-sd-20261030.img \
+  --sha256 dc10e643071da7e13c0c52d5f5424bf6c7606d62621e5e07c38b4e18ebccd57b \
+  --device /dev/sdb --expected-size 15931539456 \
+  --expected-serial 000000002961 --check
+```
+
+Check mode is the default and performs no writes. For the separately authorized
+destructive operation, run the same command with `sudo python3` and replace
+`--check` with `--write` in a local terminal. Enter the sudo password locally,
+then type the exact device path at the confirmation prompt. No backup is made.
+The tool rejects mounted/system/held devices, partitions, changed identity,
+wrong hashes, symlinks and insufficient capacity; write mode obtains exclusive
+access and flushes/compares every image byte by readback. Failure or interruption
+may leave an incomplete card: do not boot it. Bytes beyond the image length are
+not erased; this is not secure erasure.
+
+Actual privileged flashing/readback and native SD boot have **not** been
+exercised by the assistant. P05 tested recovery is still required before a
+coordinated board boot. No eMMC overwrite or fuse programming is authorized.
+
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
 

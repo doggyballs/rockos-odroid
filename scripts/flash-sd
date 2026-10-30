@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Check or explicitly flash one identified USB SD device; never mount its contents."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+CHUNK = 4 * 1024 * 1024
+BLKGETSIZE64 = 0x80081272
+BLKFLSBUF = 0x1261
+BLKROGET = 0x125e
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def unescape(value):
+    return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), value)
+
+
+def number(path):
+    return int(path.read_text().strip())
+
+
+def inventory():
+    result = subprocess.run(
+        ['/usr/bin/lsblk', '--json', '--bytes', '--list', '--output',
+         'NAME,PATH,MAJ:MIN,TYPE,SIZE,RM,RO,TRAN,SERIAL'],
+        check=True, capture_output=True, text=True,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+    rows = json.loads(result.stdout)['blockdevices']
+    require(isinstance(rows, list) and rows, 'Empty block-device inventory')
+    return rows
+
+
+def mounted_devices(all_namespaces):
+    paths = {Path('/proc/self/mountinfo'), Path('/proc/1/mountinfo')}
+    if all_namespaces:
+        paths.update(Path('/proc').glob('[0-9]*/mountinfo'))
+    devices = set()
+    for path in paths:
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            require(not path.parent.exists(), 'Mount information disappeared')
+            continue
+        if not text and path not in (Path('/proc/self/mountinfo'), Path('/proc/1/mountinfo')):
+            # Kernel threads and exiting processes may have no mount namespace.
+            # The exclusive block open is the final cross-namespace busy guard.
+            continue
+        require(bool(text), 'Empty host mount information')
+        for line in text.splitlines():
+            fields = line.split()
+            require(len(fields) >= 10 and '-' in fields, 'Unknown mount information')
+            require(re.fullmatch(r'\d+:\d+', fields[2]), 'Unknown mounted device')
+            if path in (Path('/proc/self/mountinfo'), Path('/proc/1/mountinfo')) and fields[4] == '/':
+                require((Path('/sys/dev/block') / fields[2]).exists(),
+                        'Cannot establish block-backed host root ancestry; containers/unknown roots refused')
+            devices.add(fields[2])
+    return devices
+
+
+def inspect_target(args, image_stat):
+    # Canonical /dev nodes only: aliases are deliberately refused, not silently resolved.
+    device = Path(args.device)
+    require(device.is_absolute() and str(device.resolve(strict=True)) == args.device,
+            'Use the exact canonical absolute device path, without symlinks')
+    info = device.lstat()
+    require(stat.S_ISBLK(info.st_mode), 'Target is not a block device')
+    devno = f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+    node = Path('/sys/dev/block') / devno
+    real = node.resolve(strict=True)
+    require(not (real / 'partition').exists(), 'Target is a partition, not a whole disk')
+    require(number(real / 'removable') == 1, 'Target is not removable')
+    require(number(real / 'ro') == 0, 'Target is read-only')
+    require(number(real / 'size') * 512 == args.expected_size, 'Sysfs capacity mismatch')
+    # A disk sequence distinguishes reinsertions even when the major/minor is reused.
+    diskseq = number(real / 'diskseq')
+    require(diskseq > 0, 'Missing disk generation identity')
+    rows = inventory()
+    matches = [row for row in rows if row.get('maj:min') == devno]
+    require(len(matches) == 1, 'Ambiguous target identity')
+    row = matches[0]
+    require(row.get('path') == args.device and row.get('type') == 'disk',
+            'Target is not an unambiguous whole disk')
+    require(row.get('tran') == 'usb' and row.get('rm') in (True, 1)
+            and row.get('ro') in (False, 0), 'Target must be writable removable USB storage')
+    require(row.get('size') == args.expected_size, 'Device capacity mismatch')
+    require(row.get('serial') == args.expected_serial, 'Reader serial mismatch')
+    same_serial = [r for r in rows if r.get('type') == 'disk'
+                   and r.get('serial') == args.expected_serial and r.get('size', 0) > 0]
+    require(len(same_serial) == 1, 'Reader serial is ambiguous across media-bearing disks')
+    usb_parents = [p for p in real.parents if (p / 'idVendor').exists()
+                   and (p / 'idProduct').exists()]
+    require(bool(usb_parents), 'No USB hardware ancestry')
+    usb = usb_parents[0]
+    require((usb / 'serial').read_text().strip() == args.expected_serial,
+            'USB hardware serial is missing or disagrees')
+    descendants = [real] + [p for p in real.iterdir() if (p / 'partition').exists()]
+    affected = set()
+    for child in descendants:
+        affected.add((child / 'dev').read_text().strip())
+        # Reject every holder, even inactive ones: includes dm-crypt, LVM and RAID.
+        require(not list((child / 'holders').iterdir()),
+                f'{child.name} has a block holder (device mapper/RAID or other consumer)')
+    require(not affected.intersection(mounted_devices(args.write)),
+            'Target or descendant is mounted (possibly a system/root filesystem)')
+    swaps = Path('/proc/swaps').read_text().splitlines()
+    require(swaps and swaps[0].startswith('Filename'), 'Unknown swap inventory')
+    for line in swaps[1:]:
+        fields = line.split()
+        require(len(fields) == 5, 'Unknown swap entry')
+        swap = os.stat(unescape(fields[0]))
+        swap_dev = swap.st_rdev if stat.S_ISBLK(swap.st_mode) else swap.st_dev
+        require(f'{os.major(swap_dev)}:{os.minor(swap_dev)}' not in affected,
+                'Target contains active swap')
+    require(f'{os.major(image_stat.st_dev)}:{os.minor(image_stat.st_dev)}' not in affected,
+            'Image resides on the target')
+    return (info.st_rdev, str(real), diskseq, str(usb), args.expected_size,
+            args.expected_serial, tuple(sorted(affected)))
+
+
+def image_identity(fd):
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_size > 0,
+            'Image must be a nonempty regular file')
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def hash_image(fd, size):
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < size:
+        data = os.pread(fd, min(CHUNK, size - offset), offset)
+        require(bool(data), 'Image ended prematurely')
+        digest.update(data)
+        offset += len(data)
+    return digest.hexdigest()
+
+
+def flash(args, source, image_id, identity):
+    require(sys.stdin.isatty(), 'Destructive confirmation requires an interactive terminal')
+    print('WARNING: all existing data on this target may be lost; no backup is made.')
+    print('This is NOT secure erasure. Reader serial identifies the reader, not the card.')
+    answer = input(f'Type the exact device path {args.device} to overwrite it: ')
+    require(answer == args.device, 'Exact device confirmation did not match')
+    # O_EXCL asks the kernel to reject mounted/in-use block devices, across namespaces.
+    target = os.open(args.device, os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(target, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.fstat(target).st_rdev == identity[0], 'Opened target identity changed')
+        size = struct.unpack('=Q', fcntl.ioctl(target, BLKGETSIZE64, bytes(8)))[0]
+        readonly = struct.unpack('=I', fcntl.ioctl(target, BLKROGET, bytes(4)))[0]
+        require(size == args.expected_size and readonly == 0, 'Opened capacity/read-only mismatch')
+        require(image_identity(source) == image_id, 'Image changed after hashing')
+        require(inspect_target(args, os.fstat(source)) == identity,
+                'Target changed before writing')
+        written_hash = hashlib.sha256()
+        offset = 0
+        while offset < image_id[2]:
+            data = os.pread(source, min(CHUNK, image_id[2] - offset), offset)
+            require(bool(data), 'Image ended during write; target is incomplete')
+            written_hash.update(data)
+            view = memoryview(data)
+            while view:
+                count = os.pwrite(target, view, offset)
+                require(count > 0, 'Short device write; target is incomplete')
+                offset += count
+                view = view[count:]
+        os.fsync(target)
+        fcntl.ioctl(target, BLKFLSBUF)
+        require(image_identity(source) == image_id and written_hash.hexdigest() == args.sha256,
+                'Source changed during write; do not boot this target')
+        offset = 0
+        readback_hash = hashlib.sha256()
+        while offset < image_id[2]:
+            amount = min(CHUNK, image_id[2] - offset)
+            expected = os.pread(source, amount, offset)
+            actual = os.pread(target, amount, offset)
+            require(len(expected) == amount and actual == expected,
+                    f'Readback mismatch at byte {offset}; do not boot this target')
+            readback_hash.update(actual)
+            offset += amount
+        require(readback_hash.hexdigest() == args.sha256 and image_identity(source) == image_id,
+                'Readback digest/source stability check failed')
+        print(f'PASS: {offset} image bytes flushed and read back byte-for-byte.')
+        print('Remaining device bytes were not overwritten. No secure erasure is claimed.')
+        print('No partitions were mounted/formatted and no boot scripts were invoked.')
+    finally:
+        os.close(target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'Default is check-only. Linux host required (not a container). Check mode needs '
+        'readable sysfs/procfs and lsblk, not raw-device access. Write mode requires root '
+        'and interactive exact-path confirmation. Disable automounters and keep the '
+        'reader/card connected throughout; serial identifies a reader, not unique media. '
+        'No secure erasure, partition mounting, or boot-script execution.'))
+    parser.add_argument('--image', required=True)
+    parser.add_argument('--sha256', required=True)
+    parser.add_argument('--device', required=True)
+    parser.add_argument('--expected-size', required=True, type=int)
+    parser.add_argument('--expected-serial', required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='check only (default)')
+    mode.add_argument('--write', action='store_true', help='write after interactive confirmation')
+    args = parser.parse_args()
+    require(re.fullmatch(r'[0-9a-fA-F]{64}', args.sha256), 'Invalid SHA-256 hex digest')
+    args.sha256 = args.sha256.lower()
+    require(args.expected_size > 0, 'Expected size must be positive')
+    require(args.expected_serial and args.expected_serial.strip() == args.expected_serial
+            and args.expected_serial.isprintable(), 'Invalid expected reader serial')
+    require(not args.write or os.geteuid() == 0, '--write requires root; no credentials are handled')
+    image = Path(args.image)
+    require(not image.is_symlink() and stat.S_ISREG(image.lstat().st_mode),
+            'Image must be a regular file, not a symlink')
+    source = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        image_id = image_identity(source)
+        require(image_id[2] <= args.expected_size, 'Image is larger than target')
+        identity = inspect_target(args, os.fstat(source))
+        require(hash_image(source, image_id[2]) == args.sha256, 'Image SHA-256 mismatch')
+        require(image_identity(source) == image_id, 'Image changed while hashing')
+        require(inspect_target(args, os.fstat(source)) == identity, 'Target changed during checks')
+        print(f'Target: {args.device}; size: {args.expected_size}; USB reader serial: {args.expected_serial}')
+        print(f'Image: {image}; bytes: {image_id[2]}; SHA-256: {args.sha256}', flush=True)
+        if args.write:
+            flash(args, source, image_id, identity)
+        else:
+            print('CHECK PASSED: metadata and image hash only; no device writes performed.')
+            print('Write mode additionally requires root, exclusive device access and exact confirmation.')
+            print('Reader serial is not unique card identity. No secure erasure is claimed.')
+    finally:
+        os.close(source)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError, EOFError) as error:
+        print(f'REFUSED: {error}', file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print('INTERRUPTED: if writing started, target may be incomplete; do not boot it.', file=sys.stderr)
+        sys.exit(130)
