@@ -71,16 +71,19 @@ versions, hashes and remaining gates.
 scripts/build-debian-runtime build \
   --profile standalone-development \
   --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-development-20261030-bpf.tar
+  --output artifacts/standalone-development-20261031-mountpoint.tar
 scripts/build-debian-runtime build \
   --profile standalone-production \
   --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-production-20261030-bpf.tar
+  --output artifacts/standalone-production-20261031-mountpoint.tar
 ```
 
 Both profiles package a locked kiosk account, static startup/broker/session
 units, explicit init/udev/module/display/BPF dependencies, read-only-root
-preflight and bounded volatile mounts. Development retains a RAM-only journal;
+preflight and bounded volatile mounts. The root-owned `/opt/rockos-session`
+bind destination is created at build time, not on the read-only booted root.
+Failure status reports sanitized manager result/exit codes without journal or
+browser contents. Development retains a RAM-only journal;
 production disables journal storage. Neither provides a login, SSH service,
 host networking setup or removable-media interface. Profile names do not
 certify production safety.
@@ -101,7 +104,7 @@ device. Run through fakeroot, not sudo:
 ```sh
 fakeroot -- python3 scripts/build-sd-image \
   --inputs artifacts/sd-vendor-inputs \
-  --output artifacts/rockos-m1s-development-sd-20261031.img
+  --output artifacts/rockos-m1s-development-sd-20261031-session.img
 ```
 
 The input directory must contain the exact files/hashes in
@@ -121,7 +124,7 @@ There is no initramfs shell, network setup, filesystem repair or alternate root.
 Vendor firmware fallback **before** our boot script remains unconstrained.
 
 The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
-`0d64776c7b19e66cc8e3b4f92a390aa58fff3c21786762fc3e7ee4bc5184779b`.
+`97332f2ceee2af9a32424fcebf112f69ab8059c531f1144ab9decf3fd14fdeaa`.
 Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
 qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
 
@@ -134,8 +137,8 @@ exchange media during the operation.
 
 ```sh
 python3 scripts/flash-sd \
-  --image artifacts/rockos-m1s-development-sd-20261031.img \
-  --sha256 0d64776c7b19e66cc8e3b4f92a390aa58fff3c21786762fc3e7ee4bc5184779b \
+  --image artifacts/rockos-m1s-development-sd-20261031-session.img \
+  --sha256 97332f2ceee2af9a32424fcebf112f69ab8059c531f1144ab9decf3fd14fdeaa \
   --device /dev/sdb --expected-size 15931539456 \
   --expected-serial 000000002961 --check
 ```
@@ -150,10 +153,11 @@ access and flushes/compares every image byte by readback. Failure or interruptio
 may leave an incomplete card: do not boot it. Bytes beyond the image length are
 not erased; this is not secure erasure.
 
-The operator reported successful privileged flashing and byte-for-byte readback
-of all 2,298,478,592 original-image bytes. That native trial reached the
-kernel/initramfs but stopped there; an invalid MMC removable-flag check was
-identified and corrected. The new image still needs a native trial. P05's
+Operator flash/readback passed for the first two images. After the MMC
+card-type correction, native boot reached packaged systemd, preparation and
+the device broker, then failed at session startup. A real systemd VM reproduced
+the missing `/opt/rockos-session` mountpoint as `226/NAMESPACE`; the latest
+image fixes its packaging and still needs native qualification. P05's
 external-preservation route is now satisfied for a coordinated SD trial:
 offline eMMC user-area backup, full byte comparison and both read-only
 filesystem checks passed, and USB recovery access was exercised. This is not

@@ -201,6 +201,20 @@ def main():
     os.umask(0o022)
     if action == 'failure':
         print('RockOS startup/session failed. No automatic restart or shell. Power off; use trusted recovery.', flush=True)
+        # Manager-owned metadata only: never expose journal/browser output here.
+        for name in ('prepare', 'seat', 'session'):
+            try:
+                values = dict(line.split('=', 1) for line in run([
+                    'systemctl', 'show', 'rockos-kiosk-' + name + '.service',
+                    '--property=Result,ExecMainCode,ExecMainStatus']).splitlines())
+                require(re.fullmatch(r'[a-z-]{1,32}', values['Result']) is not None)
+                require(all(re.fullmatch(r'[0-9]{1,3}', values[key]) is not None
+                            for key in ('ExecMainCode', 'ExecMainStatus')))
+                print('RockOS ' + name + ': result=' + values['Result'] +
+                      ' code=' + values['ExecMainCode'] +
+                      ' status=' + values['ExecMainStatus'], flush=True)
+            except Exception:
+                print('RockOS ' + name + ': manager status unavailable.', flush=True)
         return
     if action == 'ready':
         ready()

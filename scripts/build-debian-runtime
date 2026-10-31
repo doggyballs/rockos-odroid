@@ -71,6 +71,10 @@ def standalone(root, profile):
         destination = 'usr/libexec/' + name
         put(root, destination, body, 0o755)
         installed[destination] = hashlib.sha256(body).hexdigest()
+    # PID 1 cannot create this bind destination once the system root is read-only.
+    session = root / 'opt/rockos-session'
+    session.mkdir(mode=0o755)
+    os.chown(session, 0, 0)
     if not (root / 'usr/lib/systemd/system/rockos-kiosk.target').is_file():
         raise RuntimeError('Missing standalone startup target')
     run(['chroot', str(root), '/usr/sbin/groupadd', '--system', 'rockos-kiosk'])
@@ -287,6 +291,10 @@ def assemble(args, staging):
             manifest = json.load(archive.extractfile('./usr/share/rockos/runtime-manifest.json'))
             if manifest['profile'] != args.profile:
                 raise RuntimeError('Packaged profile mismatch')
+            if args.profile != 'runtime':
+                target = archive.getmember('./opt/rockos-session')
+                if not target.isdir() or target.uid != 0 or target.gid != 0 or target.mode != 0o755:
+                    raise RuntimeError('Unsafe or missing standalone session mountpoint')
             for name, digest in manifest.get('standalone_policy', {}).get('installed_input_sha256', {}).items():
                 member = archive.getmember('./' + name)
                 if not member.isfile() or member.uid != 0 or member.gid != 0:
