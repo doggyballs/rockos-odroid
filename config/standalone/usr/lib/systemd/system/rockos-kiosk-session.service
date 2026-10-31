@@ -21,8 +21,9 @@ BindReadOnlyPaths=/run/rockos-chromium-payload:/opt/rockos-session /run/rockos-c
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
-RestrictSUIDSGID=yes
-ProtectKernelTunables=yes
+# bwrap needs openat2 and an unobscured procfs for its nested namespaces.
+# NoNewPrivileges/capability bounds remain; kernel-write denial is self-checked.
+ReadOnlyPaths=/sys
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 LockPersonality=yes

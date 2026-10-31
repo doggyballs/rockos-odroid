@@ -157,8 +157,7 @@ def start(root):
             path.chmod(0o444)
         common = [
             'RootDirectory=' + str(root), 'MountAPIVFS=yes', 'ProtectSystem=strict',
-            'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes',
-            'ProtectKernelTunables=yes', 'ProtectKernelModules=yes',
+            'NoNewPrivileges=yes', 'ProtectKernelModules=yes',
             'ProtectControlGroups=yes', 'LockPersonality=yes', 'LimitCORE=0',
             'StandardOutput=null', 'StandardError=null', 'UMask=0077',
             'KillMode=control-group', 'TimeoutStopSec=10', 'Restart=no',
@@ -166,6 +165,7 @@ def start(root):
             'SystemCallArchitectures=native',
         ]
         seat = common + [
+            'RestrictSUIDSGID=yes', 'ProtectKernelTunables=yes',
             'PrivateNetwork=yes',
             'BindPaths=' + str(SEAT) + ':/run', 'RestrictAddressFamilies=AF_UNIX',
             'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_TTY_CONFIG CAP_DAC_OVERRIDE CAP_CHOWN',
@@ -185,6 +185,9 @@ def start(root):
                        "ExecStartPost=/bin/sh -c '" + ready + "'\n")
         run(['systemctl', 'daemon-reload'])
         browser = common + [
+            # RestrictSUIDSGID blocks openat2; ProtectKernelTunables obscures
+            # procfs and prevents bwrap's nested proc mount. Keep /sys read-only.
+            'ReadOnlyPaths=/sys',
             # Cage needs host udev netlink multicast for input hotplug. IP sockets
             # remain seccomp-denied; Chromium gets its own network namespace.
             'User=' + str(account.pw_uid), 'Group=' + str(account.pw_gid),
@@ -275,8 +278,20 @@ def verify_exec():
     status = Path('/proc/self/status').read_text()
     if 'NoNewPrivs:\t1' not in status or 'CapEff:\t0000000000000000' not in status:
         raise RuntimeError('Missing privilege confinement')
+    # Opening these fixed sysctls checks write permission without changing data.
+    # The outer service must leave procfs unobscured for nested namespace setup.
+    for path in ('/proc/sys/kernel/core_pattern', '/proc/sys/kernel/kptr_restrict'):
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+        except OSError as error:
+            if error.errno not in (1, 13, 30):
+                raise
+        else:
+            os.close(descriptor)
+            raise RuntimeError('Kernel tunable is writable inside browser boundary')
     report = {'network_socket_denied': True, 'host_surfaces_hidden': True,
               'runtime_read_only': True, 'no_new_privileges': True,
+              'kernel_tunables_write_denied': True,
               'html_sha256': hashlib.sha256(Path(INSIDE + '/entropylab.html').read_bytes()).hexdigest()}
     Path('/home/kiosk/confinement.json').write_text(json.dumps(report))
     args = ['/usr/bin/chromium', '--ozone-platform=wayland', '--disable-gpu',
