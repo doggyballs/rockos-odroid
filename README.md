@@ -153,7 +153,7 @@ access and flushes/compares every image byte by readback. Failure or interruptio
 may leave an incomplete card: do not boot it. Bytes beyond the image length are
 not erased; this is not secure erasure.
 
-Operator flash/readback passed for the first three images. The third native
+Operator flash/readback passed for the first three application-candidate images. The third native
 trial confirms that root handoff, preparation, broker startup and session
 execution now succeed, but the session exits with status 1. The prior
 `/opt/rockos-session` namespace failure is fixed; compositor versus child-stage
@@ -168,7 +168,7 @@ No eMMC overwrite or fuse programming is authorized.
 The next native experiment uses a separate **display-only diagnostic image**,
 not the application image in the command above. It never launches Chromium or
 EntropyLab and has no SSH/login fallback. See the
-[diagnostic hash, VM evidence and operator handoff](docs/vendor-runtime-smoke.md#third-native-sd-trial-session-execution-and-bounded-display-diagnosis--2026-10-31).
+[diagnostic hash, VM evidence and operator handoff](docs/vendor-runtime-smoke.md#fourth-native-trial-diagnostic-output-hidden-during-display-ownership--2026-10-31).
 
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
