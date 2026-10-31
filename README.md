@@ -160,9 +160,10 @@ application image corrects browser namespace policy incompatibilities reproduced
 under systemd 257. Its packaged-image ARM64 VM smoke starts Chromium, verifies
 read-only sysfs and browser confinement, and passes volatile-state cleanup.
 The operator now reports native SD application startup, warning dismissal,
-touch scrolling/control interaction and End Session passed. The stock release
-does not include the experimental fork's on-screen keyboard. Repeat-boot,
-full-workflow and production qualification remain open. P05's
+touch scrolling/control interaction, End Session, repeated cold starts and USB
+keyboard hotplug passed. The PSBT upload picker opens; actual file import/export
+has not been exercised. The stock release does not include the experimental
+fork's on-screen keyboard. Full-workflow and production qualification remain open. P05's
 external-preservation route is satisfied:
 offline eMMC user-area backup, full byte comparison and both read-only
 filesystem checks passed, and USB recovery access was exercised. This is not
