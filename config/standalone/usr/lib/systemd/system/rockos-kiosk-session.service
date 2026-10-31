@@ -17,13 +17,12 @@ Environment=WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 WLR_BACKENDS=drm,libinpu
 RuntimeDirectory=rockos-chromium
 RuntimeDirectoryMode=0700
 TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M /run:rw,nosuid,nodev,size=128M
-BindReadOnlyPaths=/run/rockos-chromium-payload:/opt/rockos-session /run/rockos-chromium-seat/seatd.sock:/run/seatd.sock /run/udev:/run/udev
+BindReadOnlyPaths=/run/rockos-chromium-payload:/opt/rockos-session /run/rockos-chromium-seat/seatd.sock:/run/seatd.sock /run/udev:/run/udev /sys:/sys
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
 # bwrap needs openat2 and an unobscured procfs for its nested namespaces.
 # NoNewPrivileges/capability bounds remain; kernel-write denial is self-checked.
-ReadOnlyPaths=/sys
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 LockPersonality=yes

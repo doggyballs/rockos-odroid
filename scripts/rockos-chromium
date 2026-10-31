@@ -187,7 +187,6 @@ def start(root):
         browser = common + [
             # RestrictSUIDSGID blocks openat2; ProtectKernelTunables obscures
             # procfs and prevents bwrap's nested proc mount. Keep /sys read-only.
-            'ReadOnlyPaths=/sys',
             # Cage needs host udev netlink multicast for input hotplug. IP sockets
             # remain seccomp-denied; Chromium gets its own network namespace.
             'User=' + str(account.pw_uid), 'Group=' + str(account.pw_gid),
@@ -195,7 +194,7 @@ def start(root):
             'RestrictAddressFamilies=AF_UNIX AF_NETLINK',
             'RuntimeDirectory=rockos-chromium', 'RuntimeDirectoryMode=0700',
             'TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M /run:rw,nosuid,nodev,size=128M',
-            'BindReadOnlyPaths=' + str(PAYLOAD) + ':' + INSIDE + ' ' + str(SEAT / 'seatd.sock') + ':/run/seatd.sock /run/udev:/run/udev',
+            'BindReadOnlyPaths=' + str(PAYLOAD) + ':' + INSIDE + ' ' + str(SEAT / 'seatd.sock') + ':/run/seatd.sock /run/udev:/run/udev /sys:/sys',
             'MemoryMax=900M', 'TasksMax=256', 'DevicePolicy=closed',
             'DeviceAllow=char-drm rw', 'DeviceAllow=char-input rw',
             'BindsTo=' + SEAT_UNIT, 'After=' + SEAT_UNIT,
@@ -221,6 +220,8 @@ def start(root):
 
 
 def browser():
+    if not os.statvfs('/sys').f_flag & os.ST_RDONLY:
+        raise RuntimeError('Compositor sysfs is not read-only')
     display = os.environ['WAYLAND_DISPLAY']
     if '/' in display or display in ('.', '..'):
         raise RuntimeError('Unexpected compositor socket name')
