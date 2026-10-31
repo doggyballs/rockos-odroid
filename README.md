@@ -159,18 +159,21 @@ session status 0, but intentionally did not launch the application. The new
 application image corrects browser namespace policy incompatibilities reproduced
 under systemd 257. Its packaged-image ARM64 VM smoke starts Chromium, verifies
 read-only sysfs and browser confinement, and passes volatile-state cleanup.
-Native browser/GUI acceptance remains open. P05's
-external-preservation route is now satisfied for a coordinated SD trial:
+The operator now reports native SD application startup, warning dismissal,
+touch scrolling/control interaction and End Session passed. The stock release
+does not include the experimental fork's on-screen keyboard. Repeat-boot,
+full-workflow and production qualification remain open. P05's
+external-preservation route is satisfied:
 offline eMMC user-area backup, full byte comparison and both read-only
 filesystem checks passed, and USB recovery access was exercised. This is not
 a tested destructive restore or a full hardware clone. See
 [backup coverage and restore procedure](docs/vendor-runtime-smoke.md#validated-emmc-user-area-backup-and-restore-scope).
 No eMMC overwrite or fuse programming is authorized.
 
-The next native trial uses the **normal application image** above, not a
-display-only probe. EntropyLab remains byte-for-byte unchanged; raw browser logs
+The **normal application image** above, not a display-only probe, passed this
+basic native trial. EntropyLab remains byte-for-byte unchanged; raw browser logs
 remain suppressed, with no SSH/login fallback. See
-[display acceptance and browser-policy evidence](docs/vendor-runtime-smoke.md#fifth-native-trial-display-pass-and-browser-namespace-policy--2026-10-31).
+[native acceptance, reproduction and next gates](docs/vendor-runtime-smoke.md#native-sd-application-and-touch-acceptance--2026-10-31).
 
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
