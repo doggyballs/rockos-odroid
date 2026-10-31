@@ -101,7 +101,7 @@ device. Run through fakeroot, not sudo:
 ```sh
 fakeroot -- python3 scripts/build-sd-image \
   --inputs artifacts/sd-vendor-inputs \
-  --output artifacts/rockos-m1s-development-sd-20261030.img
+  --output artifacts/rockos-m1s-development-sd-20261031.img
 ```
 
 The input directory must contain the exact files/hashes in
@@ -114,13 +114,14 @@ fresh filesystem UUIDs and a new MBR disk ID; byte reproducibility is not claime
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
 the old MBR, boot filesystem and eMMC root UUID are not copied. The initramfs
-accepts only its new UUID on a removable MMC partition, mounts it `ro,noload`,
-loads the matching touchscreen modules/quirk and starts the packaged PID 1.
+accepts only its new UUID on MMC partition 2 with card type `SD` (not eMMC),
+mounts it `ro,noload`, loads the matching touchscreen modules/quirk and starts
+the packaged PID 1.
 There is no initramfs shell, network setup, filesystem repair or alternate root.
 Vendor firmware fallback **before** our boot script remains unconstrained.
 
 The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
-`dc10e643071da7e13c0c52d5f5424bf6c7606d62621e5e07c38b4e18ebccd57b`.
+`0d64776c7b19e66cc8e3b4f92a390aa58fff3c21786762fc3e7ee4bc5184779b`.
 Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
 qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
 
@@ -133,8 +134,8 @@ exchange media during the operation.
 
 ```sh
 python3 scripts/flash-sd \
-  --image artifacts/rockos-m1s-development-sd-20261030.img \
-  --sha256 dc10e643071da7e13c0c52d5f5424bf6c7606d62621e5e07c38b4e18ebccd57b \
+  --image artifacts/rockos-m1s-development-sd-20261031.img \
+  --sha256 0d64776c7b19e66cc8e3b4f92a390aa58fff3c21786762fc3e7ee4bc5184779b \
   --device /dev/sdb --expected-size 15931539456 \
   --expected-serial 000000002961 --check
 ```
@@ -150,7 +151,9 @@ may leave an incomplete card: do not boot it. Bytes beyond the image length are
 not erased; this is not secure erasure.
 
 The operator reported successful privileged flashing and byte-for-byte readback
-of all 2,298,478,592 image bytes. Native SD boot remains untested. P05's
+of all 2,298,478,592 original-image bytes. That native trial reached the
+kernel/initramfs but stopped there; an invalid MMC removable-flag check was
+identified and corrected. The new image still needs a native trial. P05's
 external-preservation route is now satisfied for a coordinated SD trial:
 offline eMMC user-area backup, full byte comparison and both read-only
 filesystem checks passed, and USB recovery access was exercised. This is not

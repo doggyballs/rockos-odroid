@@ -2,18 +2,18 @@
 # Development SD only. No network, recovery shell, fsck or eMMC fallback.
 export PATH=/bin
 fail() {
-    echo 'RockOS early boot failed; no shell or alternate root. Power off and remove SD.' >/dev/console
+    echo "RockOS early boot failed: $1; no shell or alternate root. Power off and remove SD." >/dev/console
     while :; do sleep 60; done
 }
-mount -t devtmpfs -o nosuid devtmpfs /dev || fail
+mount -t devtmpfs -o nosuid devtmpfs /dev || fail dev-mount
 exec </dev/console >/dev/console 2>&1
-mount -t proc -o nosuid,nodev,noexec proc /proc || fail
-mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail
-mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail
+mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc-mount
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys-mount
+mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail run-mount
 # These exact modules and the quirk match the working HDMI/USB-touch baseline.
-insmod /hid-multitouch.ko || fail
-insmod /usbhid.ko quirks=0x0eef:0x0005:0x40000000 || fail
-root_uuid=$(cat /root-uuid) || fail
+insmod /hid-multitouch.ko || fail touch-module
+insmod /usbhid.ko quirks=0x0eef:0x0005:0x40000000 || fail usbhid-module
+root_uuid=$(cat /root-uuid) || fail root-uuid
 root_device=
 attempt=0
 while [ "$attempt" -lt 30 ]; do
@@ -23,19 +23,21 @@ while [ "$attempt" -lt 30 ]; do
 done
 case "$root_device" in
     /dev/mmcblk[0-9]p2) ;;
-    *) fail ;;
+    *) fail root-device ;;
 esac
 partition=${root_device##*/}
 disk=${partition%p2}
-[ "$(cat /sys/class/block/"$disk"/removable)" = 1 ] || fail
+# MMC block disks do not set GENHD_FL_REMOVABLE, even for physical SD cards.
+# The MMC card type distinguishes SD from eMMC without relying on disk numbering.
+[ "$(cat /sys/class/block/"$disk"/device/type)" = SD ] || fail root-card-type
 # noload prevents journal replay writes even though the root is mounted ro.
-mount -t ext4 -o ro,noload "$root_device" /newroot || fail
-[ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "$root_uuid" ] || fail
-[ -x /newroot/sbin/init ] || fail
-mount --move /proc /newroot/proc || fail
-mount --move /sys /newroot/sys || fail
-mount --move /run /newroot/run || fail
-mount --move /dev /newroot/dev || fail
+mount -t ext4 -o ro,noload "$root_device" /newroot || fail root-mount
+[ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "$root_uuid" ] || fail root-identity
+[ -x /newroot/sbin/init ] || fail root-init
+mount --move /proc /newroot/proc || fail proc-move
+mount --move /sys /newroot/sys || fail sys-move
+mount --move /run /newroot/run || fail run-move
+mount --move /dev /newroot/dev || fail dev-move
 exec switch_root /newroot /sbin/init
 # switch_root failure must not turn PID 1 into an interactive shell.
 while :; do sleep 60; done
