@@ -3,8 +3,8 @@
   "qualification": "Local development only; captured working eMMC firmware is not yet SD-boot-qualified or approved for redistribution",
   "inputs": {
     "runtime": {
-      "filename": "standalone-development-20261031-mountpoint.tar",
-      "sha256": "f70839b891fc1cf37fa296a30454b68056fd7fb249680f29a0aafd0d233f544c",
+      "filename": "standalone-development-20261031-browser-bind.tar",
+      "sha256": "11a0405ccc8c1e555cb6fb7a1eab77ced0f1d63a4c39041769e636b29315e6a2",
       "source": "Pinned signed-snapshot Debian standalone-development build; see vendor-runtime-smoke.md"
     },
     "kernel_modules": {

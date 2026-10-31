@@ -71,11 +71,11 @@ versions, hashes and remaining gates.
 scripts/build-debian-runtime build \
   --profile standalone-development \
   --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-development-20261031-mountpoint.tar
+  --output artifacts/standalone-development-20261031-browser-bind.tar
 scripts/build-debian-runtime build \
   --profile standalone-production \
   --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-production-20261031-mountpoint.tar
+  --output artifacts/standalone-production-20261031-browser-bind.tar
 ```
 
 Both profiles package a locked kiosk account, static startup/broker/session
@@ -104,7 +104,7 @@ device. Run through fakeroot, not sudo:
 ```sh
 fakeroot -- python3 scripts/build-sd-image \
   --inputs artifacts/sd-vendor-inputs \
-  --output artifacts/rockos-m1s-development-sd-20261031-session.img
+  --output artifacts/rockos-m1s-development-sd-20261031-browser-bind.img
 ```
 
 The input directory must contain the exact files/hashes in
@@ -124,7 +124,7 @@ There is no initramfs shell, network setup, filesystem repair or alternate root.
 Vendor firmware fallback **before** our boot script remains unconstrained.
 
 The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
-`97332f2ceee2af9a32424fcebf112f69ab8059c531f1144ab9decf3fd14fdeaa`.
+`bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786`.
 Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
 qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
 
@@ -137,8 +137,8 @@ exchange media during the operation.
 
 ```sh
 python3 scripts/flash-sd \
-  --image artifacts/rockos-m1s-development-sd-20261031-session.img \
-  --sha256 97332f2ceee2af9a32424fcebf112f69ab8059c531f1144ab9decf3fd14fdeaa \
+  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
+  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
   --device /dev/sdb --expected-size 15931539456 \
   --expected-serial 000000002961 --check
 ```
@@ -153,11 +153,13 @@ access and flushes/compares every image byte by readback. Failure or interruptio
 may leave an incomplete card: do not boot it. Bytes beyond the image length are
 not erased; this is not secure erasure.
 
-Operator flash/readback passed for the first three application-candidate images. The third native
-trial confirms that root handoff, preparation, broker startup and session
-execution now succeed, but the session exits with status 1. The prior
-`/opt/rockos-session` namespace failure is fixed; compositor versus child-stage
-failure still needs diagnosis. There is no standalone GUI acceptance. P05's
+Native SD root handoff, preparation, broker startup and Cage/display configuration
+have passed. The fifth trial verified HDMI-A-1 mode-setting at 1024×600 with
+session status 0, but intentionally did not launch the application. The new
+application image corrects browser namespace policy incompatibilities reproduced
+under systemd 257. Its packaged-image ARM64 VM smoke starts Chromium, verifies
+read-only sysfs and browser confinement, and passes volatile-state cleanup.
+Native browser/GUI acceptance remains open. P05's
 external-preservation route is now satisfied for a coordinated SD trial:
 offline eMMC user-area backup, full byte comparison and both read-only
 filesystem checks passed, and USB recovery access was exercised. This is not
@@ -165,10 +167,10 @@ a tested destructive restore or a full hardware clone. See
 [backup coverage and restore procedure](docs/vendor-runtime-smoke.md#validated-emmc-user-area-backup-and-restore-scope).
 No eMMC overwrite or fuse programming is authorized.
 
-The next native experiment uses a separate **display-only diagnostic image**,
-not the application image in the command above. It never launches Chromium or
-EntropyLab and has no SSH/login fallback. See the
-[diagnostic hash, VM evidence and operator handoff](docs/vendor-runtime-smoke.md#fourth-native-trial-diagnostic-output-hidden-during-display-ownership--2026-10-31).
+The next native trial uses the **normal application image** above, not a
+display-only probe. EntropyLab remains byte-for-byte unchanged; raw browser logs
+remain suppressed, with no SSH/login fallback. See
+[display acceptance and browser-policy evidence](docs/vendor-runtime-smoke.md#fifth-native-trial-display-pass-and-browser-namespace-policy--2026-10-31).
 
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
