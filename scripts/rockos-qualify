@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Bounded public-vector observer; no application content or journal collection."""
+import argparse
+import errno
+import json
+import os
+from pathlib import Path
+import pwd
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+SESSION = 'rockos-kiosk-session.service'
+PREPARE = 'rockos-kiosk-prepare.service'
+SEAT = 'rockos-kiosk-seat.service'
+PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
+CANARY = 'rockos-qualification-public-canary-v1'
+PUBLIC = b'RockOS qualification PUBLIC CANARY v1\n'
+FLAGS = ('network_socket_denied', 'host_surfaces_hidden', 'runtime_read_only',
+         'no_new_privileges', 'kernel_tunables_write_denied')
+ACTIVE = ('active', 'activating', 'deactivating', 'reloading')
+MEMORY_LIMIT = 900 * 1024 * 1024
+
+
+def capped(path, limit=65536):
+    with open(path, 'rb') as stream:
+        value = stream.read(limit + 1)
+    if len(value) > limit:
+        raise ValueError('bounded read exceeded')
+    return value.decode('utf-8')
+
+
+def command(args, timeout=10):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, timeout=timeout).stdout
+
+
+def properties(unit):
+    value = command(['systemctl', 'show', unit,
+                     '--property=ActiveState,ControlGroup,NRestarts,Restart'])
+    return dict(line.split('=', 1) for line in value.splitlines())
+
+
+def mounts():
+    result = []
+    for line in capped('/proc/1/mountinfo', 262144).splitlines():
+        left, right = line.split(' - ', 1)
+        fields, extra = left.split(), right.split()
+        # Only fixed ASCII mount paths are queried; encoded paths never match.
+        result.append((fields[4], set(fields[5].split(',')), extra[0],
+                       set(extra[2].split(','))))
+    return result
+
+
+def covering(entries, path):
+    matches = [entry for entry in entries
+               if entry[0] == '/' or path == entry[0] or path.startswith(entry[0] + '/')]
+    return max(matches, key=lambda entry: len(entry[0]))
+
+
+def write_canary(directory):
+    path = Path(directory) / CANARY
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(descriptor, PUBLIC)
+    finally:
+        os.close(descriptor)
+    return path
+
+
+class Observer:
+    def __init__(self, args):
+        self.args = args
+        self.checks = {}
+        self.interrupted = False
+        self.canaries = []
+        self.runtime_canary = None
+        self.browser_seen = False
+        self.inner_seen = False
+        self.sampled_max = 0
+        self.current_memory = 0
+        self.kernel_peak = None
+        self.cpu_usec = 0
+        self.samples = 0
+        self.started = time.monotonic()
+        self.first_browser_ms = None
+        self.tracked = set()
+        self.guest_identified = False
+        self.available_min = None
+        self.pressure_start = None
+        self.pressure_end = None
+
+    def identify_guest(self):
+        # Refuse accidental workstation invocation before any write probe.
+        profile = Path('/etc/rockos/profile')
+        manifest = Path('/usr/share/rockos/runtime-manifest.json')
+        for path in (profile, manifest):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError('untrusted guest identity')
+        runtime = json.loads(capped(manifest, 1024 * 1024))
+        identified = capped(profile, 128).strip() == 'standalone-development' and \
+            runtime['profile'] == 'standalone-development' and \
+            runtime['application_measured_sha256'] == PIN
+        self.check('development_guest_identity', identified)
+        if not identified:
+            raise RuntimeError('not the qualification guest')
+        self.guest_identified = True
+        self.account = pwd.getpwnam('rockos-kiosk')
+        if self.account.pw_uid == 0 or self.account.pw_gid == 0:
+            raise RuntimeError('browser account must be unprivileged')
+        self.host_userns = os.readlink('/proc/1/ns/user')
+
+    def emit(self, line):
+        print(line, flush=True)
+
+    def check(self, name, passed):
+        self.checks[name] = self.checks.get(name, True) and bool(passed)
+
+    def metric(self, name, value):
+        self.emit('QUALIFICATION METRIC ' + name + '=' + str(int(value)))
+
+    def policy(self):
+        namespaces = all(os.readlink('/proc/self/ns/' + name) ==
+                         os.readlink('/proc/1/ns/' + name) for name in ('mnt', 'net', 'pid', 'user'))
+        self.check('pid1_namespaces', namespaces)
+        if not namespaces:
+            raise RuntimeError('observer must not manufacture policy')
+        entries = mounts()
+        self.check('root_read_only', all('ro' in covering(entries, path)[1]
+                                        for path in ('/', '/usr', '/etc', '/opt')))
+        self.check('boot_unmounted', not any(entry[0] == '/boot' or
+                   entry[0].startswith('/boot/') for entry in entries))
+        volatile = all(covering(entries, path)[2] == 'tmpfs' and
+                       'rw' in covering(entries, path)[1] and
+                       any(option.startswith('size=') for option in covering(entries, path)[3])
+                       for path in ('/run', '/tmp', '/var', '/home', '/dev/shm'))
+        self.check('volatile_tmpfs', volatile)
+        self.check('no_swap', len(capped('/proc/swaps').splitlines()) == 1)
+        self.check('core_suppressed', capped('/proc/sys/kernel/core_pattern').strip() == '/dev/null'
+                   and capped('/proc/sys/fs/suid_dumpable').strip() == '0')
+        self.check('links_down', all(not int(capped(p / 'flags', 64).strip(), 16) & 1
+                   for p in Path('/sys/class/net').iterdir() if p.name != 'lo'))
+        # TCP LISTEN and every bound UDP socket count as INET listeners.
+        listeners = 0
+        for table in ('tcp', 'tcp6', 'udp', 'udp6'):
+            for line in capped('/proc/1/net/' + table, 262144).splitlines()[1:]:
+                fields = line.split()
+                if (table.startswith('tcp') and fields[3] == '0A') or (
+                        table.startswith('udp') and int(fields[1].rsplit(':', 1)[1], 16)):
+                    listeners += 1
+        self.check('no_inet_listeners', listeners == 0)
+        return entries, volatile
+
+    def probes(self, entries, volatile):
+        # Never write a probe unless PID1 already reports the intended RO root.
+        if not self.guest_identified or not self.checks.get('root_read_only'):
+            raise RuntimeError('unsafe probe target')
+        # A fixed public root probe tests EROFS, not a service-private RO bind.
+        try:
+            made = write_canary('/')
+        except OSError as error:
+            self.check('root_write_denied', error.errno == errno.EROFS)
+        else:
+            made.unlink()
+            self.check('root_write_denied', False)
+        if not volatile:
+            return
+        for directory in ('/run', '/tmp', '/var/tmp', '/home', '/dev/shm'):
+            if covering(entries, directory)[2] != 'tmpfs':
+                raise RuntimeError('canary path is not volatile')
+            path = write_canary(directory)
+            self.canaries.append(path)
+            self.check('public_canary_roundtrip', capped(path, 128).encode() == PUBLIC)
+
+    def sample(self):
+        state = properties(SESSION)
+        self.check('no_automatic_restart', state['Restart'] == 'no' and int(state['NRestarts']) == 0)
+        if state['ActiveState'] not in ACTIVE:
+            return False
+        group = state['ControlGroup']
+        if group != '/system.slice/' + SESSION:
+            raise RuntimeError('unexpected session cgroup')
+        root = Path('/sys/fs/cgroup' + group)
+        current = int(capped(root / 'memory.current', 64))
+        self.current_memory = current
+        self.sampled_max = max(current, self.sampled_max)
+        self.check('memory_limit', int(capped(root / 'memory.max', 64)) == MEMORY_LIMIT
+                   and current <= MEMORY_LIMIT)
+        peak_path = root / 'memory.peak'
+        if peak_path.exists():
+            self.kernel_peak = max(self.kernel_peak or 0, int(capped(peak_path, 64)))
+        cpu = dict(line.split() for line in capped(root / 'cpu.stat', 4096).splitlines())
+        self.cpu_usec = max(self.cpu_usec, int(cpu['usage_usec']))
+        events = dict(line.split() for line in capped(root / 'memory.events', 4096).splitlines())
+        self.check('no_cgroup_oom', int(events['oom']) == 0 and int(events['oom_kill']) == 0)
+        memory = dict(line.split(':', 1) for line in capped('/proc/meminfo').splitlines())
+        available = int(memory['MemAvailable'].split()[0]) * 1024
+        self.available_min = min(self.available_min if self.available_min is not None else available, available)
+        pressure = Path('/proc/pressure/memory')
+        if pressure.exists():
+            fields = next(line.split()[1:] for line in capped(pressure, 4096).splitlines()
+                          if line.startswith('some '))
+            total = int(dict(field.split('=', 1) for field in fields)['total'])
+            if self.pressure_start is None:
+                self.pressure_start = total
+            self.pressure_end = total
+        self.samples += 1
+        for procs in [root / 'cgroup.procs', *root.glob('**/cgroup.procs')]:
+            try:
+                pids = capped(procs).splitlines()
+            except FileNotFoundError:
+                continue
+            for value in pids:
+                pid = int(value)
+                proc = Path('/proc') / str(pid)
+                try:
+                    executable = os.readlink(proc / 'exe')
+                    identity = capped(proc / 'stat', 8192).rsplit(')', 1)[1].split()[19]
+                    self.tracked.add((pid, identity))
+                    if executable != '/usr/lib/chromium/chromium':
+                        continue
+                    self.browser_seen = True
+                    if self.first_browser_ms is None:
+                        self.first_browser_ms = (time.monotonic() - self.started) * 1000
+                        self.metric('browser_pid', pid)
+                    try:
+                        status = dict(line.split(':', 1) for line in capped(proc / 'status').splitlines())
+                        nnp = int(status['NoNewPrivs']) == 1
+                        host_identity = (
+                            [int(value) for value in status['Uid'].split()] == [self.account.pw_uid] * 4 and
+                            [int(value) for value in status['Gid'].split()] == [self.account.pw_gid] * 4)
+                        if os.readlink(proc / 'ns/user') == self.host_userns:
+                            scoped = int(status['CapEff'], 16) == 0 and int(status['CapPrm'], 16) == 0
+                        else:
+                            # Chromium's nested sandbox can hold capabilities in
+                            # its own userns. These are not host capabilities.
+                            # Since we share PID1's userns, map column two names
+                            # HOST IDs: accept only singleton mappings to kiosk,
+                            # never a blanket exemption for a different userns.
+                            scoped = True
+                            for name, expected in (('uid_map', self.account.pw_uid),
+                                                   ('gid_map', self.account.pw_gid)):
+                                mapping = [list(map(int, line.split()))
+                                           for line in capped(proc / name, 4096).splitlines()]
+                                scoped &= (len(mapping) == 1 and len(mapping[0]) == 3 and
+                                           mapping[0][0] >= 0 and mapping[0][1:] == [expected, 1])
+                        self.check('browser_no_new_privileges', nnp)
+                        self.check('browser_host_identity', host_identity)
+                        self.check('browser_capabilities_scoped', scoped)
+                        self.check('browser_privileges', nnp and host_identity and scoped)
+                    except PermissionError:
+                        self.check('browser_privileges', False)
+                        continue
+                    limits = capped(proc / 'limits', 16384)
+                    # The label has four words; soft/hard fields follow it.
+                    core = next(line.split()[4:6] for line in limits.splitlines()
+                                if line.startswith('Max core file size'))
+                    self.check('browser_core_limit', core == ['0', '0'])
+                    if self.inner_seen:
+                        continue
+                    report_path = proc / 'root/home/kiosk/confinement.json'
+                    if not report_path.exists():
+                        continue
+                    descriptor = os.open(report_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        info = os.fstat(descriptor)
+                        if not stat.S_ISREG(info.st_mode) or info.st_size > 2048:
+                            raise RuntimeError('invalid fixed report')
+                        data = os.read(descriptor, 2049)
+                    finally:
+                        os.close(descriptor)
+                    report = json.loads(data)
+                    self.check('inner_confinement', set(report) == set(FLAGS) | {'html_sha256'}
+                               and all(report.get(flag) is True for flag in FLAGS)
+                               and report.get('html_sha256') == PIN)
+                    for flag in FLAGS:
+                        self.check('inner_' + flag, report.get(flag) is True)
+                    if report.get('html_sha256') == PIN:
+                        self.emit('QUALIFICATION HASH html_sha256=' + PIN)
+                    self.inner_seen = True
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+        runtime = Path('/run/rockos-chromium')
+        if self.runtime_canary is None and runtime.is_dir():
+            self.runtime_canary = write_canary(runtime)
+            self.check('session_canary_roundtrip', capped(self.runtime_canary, 128).encode() == PUBLIC)
+        return True
+
+    def cleanup(self):
+        if not self.guest_identified:
+            return
+        command(['systemctl', 'stop', PREPARE], timeout=35)
+        # Wait beyond service stop completion to detect an unintended restart.
+        time.sleep(2)
+        for unit in (SESSION, SEAT, PREPARE):
+            state = properties(unit)
+            self.check('units_stopped', state['ActiveState'] not in ACTIVE)
+            self.check('no_automatic_restart', state['Restart'] == 'no' and int(state['NRestarts']) == 0)
+        survivors = False
+        for pid, identity in self.tracked:
+            try:
+                survivors |= capped('/proc/' + str(pid) + '/stat', 8192).rsplit(')', 1)[1].split()[19] == identity
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        self.check('session_processes_gone', not survivors)
+        self.check('session_paths_gone', not any(Path(path).exists() for path in (
+            '/run/rockos-chromium', '/run/rockos-chromium-payload',
+            '/run/rockos-chromium-seat', '/run/rockos-kiosk-owned')))
+        self.check('session_canary_removed', self.runtime_canary is not None and
+                   not os.path.lexists(self.runtime_canary))
+        for path in self.canaries:
+            self.check('public_canary_retained_until_cleanup', capped(path, 128).encode() == PUBLIC)
+            path.unlink()
+        self.check('public_canaries_removed', all(not os.path.lexists(path) for path in self.canaries))
+
+    def run(self):
+        self.emit('QUALIFICATION BEGIN environment=' + self.args.environment +
+                  ' duration_seconds=' + str(self.args.duration))
+        self.emit('QUALIFICATION LIMIT session_memory_bytes=' + str(MEMORY_LIMIT))
+        self.emit('QUALIFICATION LIMIT sample_interval_milliseconds=500')
+        self.metric('observer_start_uptime_milliseconds', float(capped('/proc/uptime', 128).split()[0]) * 1000)
+        try:
+            if os.geteuid() != 0:
+                raise RuntimeError('trusted root observer required')
+            self.identify_guest()
+            entries, volatile = self.policy()
+            self.probes(entries, volatile)
+            while time.monotonic() - self.started < self.args.duration and not self.interrupted:
+                self.policy()
+                try:
+                    running = self.sample()
+                except FileNotFoundError:
+                    # Normal End Session can remove the cgroup between reads.
+                    if properties(SESSION)['ActiveState'] in ACTIVE:
+                        raise
+                    running = False
+                if not running:
+                    break
+                time.sleep(0.5)
+            self.check('observer_not_interrupted', not self.interrupted)
+        except Exception:
+            self.check('observer_execution', False)
+        finally:
+            try:
+                self.cleanup()
+            except Exception:
+                self.check('cleanup_execution', False)
+                # A timed-out synchronous request may still be completing in PID1.
+                subprocess.run(['systemctl', '--no-block', 'stop', PREPARE],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        self.check('browser_observed', self.browser_seen)
+        self.check('inner_report_observed', self.inner_seen)
+        self.metric('samples', self.samples)
+        self.metric('session_memory_last_sample_bytes', self.current_memory)
+        self.metric('session_memory_sampled_max_bytes', self.sampled_max)
+        self.metric('kernel_memory_peak_available', self.kernel_peak is not None)
+        if self.kernel_peak is not None:
+            self.metric('session_memory_kernel_peak_bytes', self.kernel_peak)
+        self.metric('session_cpu_sampled_usage_microseconds', self.cpu_usec)
+        if self.available_min is not None:
+            self.metric('system_mem_available_sampled_min_bytes', self.available_min)
+        self.metric('system_memory_pressure_available', self.pressure_start is not None)
+        if self.pressure_start is not None:
+            self.metric('system_memory_pressure_some_microseconds', self.pressure_end - self.pressure_start)
+        self.metric('elapsed_milliseconds', (time.monotonic() - self.started) * 1000)
+        if self.first_browser_ms is not None:
+            self.metric('browser_process_observed_milliseconds', self.first_browser_ms)
+        console = None
+        if self.args.environment == 'native' and self.guest_identified:
+            try:
+                console = os.open('/dev/tty1', os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
+            except OSError:
+                self.check('native_console_available', False)
+        for name, passed in sorted(self.checks.items()):
+            self.emit('QUALIFICATION CHECK ' + name + (' PASS' if passed else ' FAIL'))
+        self.emit('QUALIFICATION NOTE process_presence_is_not_ui_ready_latency')
+        self.emit('QUALIFICATION NOTE no_secure_ram_erasure_or_production_offline_certification')
+        passed = bool(self.checks) and all(self.checks.values())
+        self.emit('QUALIFICATION PASS' if passed else 'QUALIFICATION FAIL')
+        self.emit('QUALIFICATION END')
+        if self.args.environment == 'native' and self.guest_identified:
+            # A photo-readable final page, not a scrolling dump of every check.
+            failed = [name for name, result in sorted(self.checks.items()) if not result]
+            summary = [
+                'RockOS DIAGNOSTIC - PUBLIC VECTORS ONLY',
+                'QUALIFICATION PASS' if passed else 'QUALIFICATION FAIL',
+                'Checks: ' + str(len(self.checks)) + '; failed: ' + str(len(failed)),
+                'Observed browser process ms: ' + str(int(self.first_browser_ms or 0)),
+                'Process presence is NOT UI-ready latency.',
+                'Elapsed ms: ' + str(int((time.monotonic() - self.started) * 1000)),
+                'Session sampled memory max bytes: ' + str(self.sampled_max),
+                'Kernel memory peak bytes: ' + (str(self.kernel_peak) if self.kernel_peak is not None else 'UNAVAILABLE'),
+                'Session memory limit bytes: ' + str(MEMORY_LIMIT),
+                'Session CPU usec: ' + str(self.cpu_usec) + '; samples: ' + str(self.samples),
+                'System available memory sampled min bytes: ' + str(self.available_min or 0),
+                'No secure RAM erasure or production offline certification.',
+            ]
+            summary += ['Failed: ' + ','.join(failed[index:index + 3])
+                        for index in range(0, min(len(failed), 15), 3)]
+            if len(failed) > 15:
+                summary.append('Additional failed checks: ' + str(len(failed) - 15))
+            summary.append('QUALIFICATION END')
+            if console is not None:
+                try:
+                    os.write(console, ('\033[2J\033[H' + '\n'.join(summary) + '\n').encode())
+                except OSError:
+                    return 1
+                finally:
+                    os.close(console)
+        return 0 if passed else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--duration', type=int, default=120)
+    parser.add_argument('--environment', choices=('native', 'vm'), default='native')
+    args = parser.parse_args()
+    if not 30 <= args.duration <= 300:
+        parser.error('duration must be 30..300 seconds')
+    observer = Observer(args)
+    def interrupted(_signum, _frame):
+        observer.interrupted = True
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    return observer.run()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        # No exception text, journal, argv, application data or traceback.
+        print('QUALIFICATION CHECK observer_execution FAIL\nQUALIFICATION FAIL\nQUALIFICATION END', flush=True)
+        try:
+            subprocess.run(['systemctl', '--no-block', 'stop', PREPARE],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+        sys.exit(1)

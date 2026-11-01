@@ -1,0 +1,22 @@
+[Unit]
+Description=RockOS bounded public-vector qualification observer (diagnostic only)
+# Ordering only: do not keep StopWhenUnneeded preparation/broker alive.
+After=local-fs.target rockos-kiosk-session.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 /run/rockos-qualification/observe.py --duration 120
+# Independent fail-safe even if Python is killed or cannot start. No blocking
+# stop transaction here: dependency shutdown must not wait on this service.
+ExecStopPost=/usr/bin/systemctl --no-block stop rockos-kiosk-prepare.service
+RuntimeMaxSec=345
+TimeoutStopSec=40
+KillMode=control-group
+Restart=no
+UMask=0077
+LimitCORE=0
+StandardInput=null
+StandardOutput=journal+console
+StandardError=null
+# Deliberately no mount/network/PID namespace: observe PID1's actual policy.
+NoNewPrivileges=yes

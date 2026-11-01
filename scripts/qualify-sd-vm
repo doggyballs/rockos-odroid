@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Qualify an immutable normal SD image in two disconnected, snapshot-backed VMs.
+
+Only fixed qualification records are retained; browser/boot output is discarded.
+The second boot is a cold guest restart, not native power-loss evidence. Run this
+host tool without sudo; it never mounts images or accesses physical devices.
+"""
+import argparse
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+import uuid
+
+BASE = Path(__file__).resolve().parent.parent
+ROOT_OFFSET = 144 * 1024 * 1024
+ROOT_SIZE = 2048 * 1024 * 1024
+TIMEOUT = 1200
+OVERRIDES = [
+    'QEMU virt ARM64 / Debian 6.12.113 kernel replaces vendor boot firmware/kernel/DTB',
+    'RAM initramfs selects virtio vda2 instead of physical SD/card-type guard; retains UUID and ro,noload checks',
+    'Installed rockos-kiosk prepare executes unchanged except display() returns /dev/null (no Rockchip DRM)',
+    'Session ExecStart uses Cage with installed payload launcher _browser, bypassing HDMI-only output selection',
+    'Session WLR_BACKENDS=headless and WLR_HEADLESS_OUTPUTS=1; all other packaged session policy retained',
+    'Actual packaged seatd/ready/cleanup retained; no seat hardware access is exercised',
+    'RAM-only orchestration unit observes PID1 namespace, invokes shared observer and initiates lifecycle checks',
+    'Preparation status is routed to serial console; browser and seatd stdout/stderr remain suppressed',
+    'Preparation TimeoutStartSec=180 replaces native 30s solely for the unchanged trust walk under TCG',
+    'Two 2GiB/2-vCPU TCG cold boots, disconnected virtio NIC without a host backend; no native resource/UI claims',
+]
+
+# The only preparation override is the unavailable physical display discovery.
+# Everything before and after it, including artifact(), remains packaged code.
+PREPARE = r'''import importlib.machinery
+import importlib.util
+import sys
+loader = importlib.machinery.SourceFileLoader('packaged_kiosk', '/usr/libexec/rockos-kiosk')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+kiosk = importlib.util.module_from_spec(spec)
+loader.exec_module(kiosk)
+kiosk.display = lambda: '/dev/null'
+sys.argv = ['/usr/libexec/rockos-kiosk', 'prepare']
+try:
+    kiosk.main()
+except Exception:
+    if kiosk.STAGE in ('installation', 'mount-policy', 'persistence-policy', 'network-policy',
+                       'account-policy', 'application-integrity', 'display', 'session-preparation'):
+        print('VM PREPARE FAIL ' + kiosk.STAGE, flush=True)
+    print('VM CHECK packaged-preparation FAIL', flush=True)
+    sys.exit(1)
+print('VM CHECK packaged-preparation PASS', flush=True)
+'''
+
+GUEST = r'''import os
+from pathlib import Path
+import pwd
+import signal
+import subprocess
+import sys
+import time
+
+SESSION = 'rockos-kiosk-session.service'
+PREPARE = 'rockos-kiosk-prepare.service'
+SEAT = 'rockos-kiosk-seat.service'
+CANARY = 'rockos-vm-public-canary-v1'
+HOST_PATHS = [Path(p) / CANARY for p in ('/run', '/tmp', '/var/tmp', '/home', '/dev/shm')]
+RUNTIME = Path('/run/rockos-chromium')
+STATE = [RUNTIME, Path('/run/rockos-chromium-payload'), Path('/run/rockos-chromium-seat'), Path('/run/rockos-kiosk-owned')]
+CGROUP = Path('/sys/fs/cgroup/system.slice')
+
+def command(args, check=True, timeout=45):
+    return subprocess.run(args, check=check, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, timeout=timeout).stdout.strip()
+
+def check(name, ok):
+    print('VM CHECK ' + name + (' PASS' if ok else ' FAIL'), flush=True)
+    if not ok:
+        raise RuntimeError('qualification failed')
+
+def property(unit, name):
+    return command(['systemctl', 'show', unit, '--property=' + name, '--value'])
+
+def process_ids(unit=SESSION):
+    root = CGROUP / unit
+    result = set()
+    if root.exists():
+        for path in root.rglob('cgroup.procs'):
+            try:
+                result.update(int(x) for x in path.read_text().split())
+            except FileNotFoundError:
+                pass
+    return result
+
+def browser():
+    for pid in sorted(process_ids()):
+        try:
+            # Actual executable, not a shell command line or a claimed report.
+            if os.readlink('/proc/' + str(pid) + '/exe') == '/usr/lib/chromium/chromium':
+                report = Path('/proc') / str(pid) / 'root/home/kiosk/confinement.json'
+                if report.is_file():
+                    return pid
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            pass
+    return None
+
+def wait_browser():
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        pid = browser()
+        if pid is not None:
+            return pid
+        time.sleep(0.25)
+    raise RuntimeError('browser unavailable')
+
+def session_canaries(pid):
+    return [RUNTIME / CANARY, Path('/proc') / str(pid) / 'root/home/kiosk' / CANARY]
+
+def plant(paths, owner=None):
+    for index, path in enumerate(paths):
+        try:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if owner is not None:
+                    # Root is deliberately unmapped in the browser's userns
+                    # tmpfs. Create only this public canary as the mapped kiosk
+                    # identity, through the already opened fixed directory.
+                    child = os.fork()
+                    if child == 0:
+                        try:
+                            os.setgroups([])
+                            os.setgid(owner.pw_gid)
+                            os.setuid(owner.pw_uid)
+                            fd = os.open(CANARY, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                         0o600, dir_fd=directory)
+                            os.write(fd, b'PUBLIC VM QUALIFICATION CANARY v1\n')
+                            os.close(fd)
+                            os._exit(0)
+                        except OSError as error:
+                            os._exit(error.errno or 1)
+                        except Exception:
+                            os._exit(1)
+                    _, status = os.waitpid(child, 0)
+                    result = os.waitstatus_to_exitcode(status)
+                    if result:
+                        raise OSError(max(1, result), 'public canary creation failed')
+                else:
+                    fd = os.open(CANARY, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+                    with os.fdopen(fd, 'wb') as stream:
+                        stream.write(b'PUBLIC VM QUALIFICATION CANARY v1\n')
+            finally:
+                os.close(directory)
+        except OSError as error:
+            print('VM CANARY FAIL index=' + str(index) + ' errno=' + str(error.errno or 0), flush=True)
+            raise
+
+def plant_browser_state(pid):
+    runtime, inner = session_canaries(pid)
+    plant([runtime])
+    plant([inner], owner=pwd.getpwnam('rockos-kiosk'))
+
+def clean(name):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        units = all(property(u, 'ActiveState') in ('inactive', 'failed') for u in (SESSION, PREPARE, SEAT))
+        if units and not any(p.exists() for p in STATE) and not any(process_ids(u) for u in (SESSION, SEAT, PREPARE)):
+            break
+        time.sleep(0.5)
+    check(name, units and not any(p.exists() for p in STATE)
+          and not any(process_ids(u) for u in (SESSION, SEAT, PREPARE)))
+    time.sleep(5)
+    check(name + '-no-restart', all(property(u, 'ActiveState') in ('inactive', 'failed')
+          and property(u, 'NRestarts') == '0' for u in (SESSION, PREPARE, SEAT))
+          and not any(p.exists() for p in STATE) and not any(process_ids(u) for u in (SESSION, SEAT, PREPARE)))
+
+def start():
+    command(['systemctl', 'reset-failed', SESSION, PREPARE, SEAT])
+    command(['systemctl', 'start', SESSION], timeout=200)
+    return wait_browser()
+
+def observe(plant_session=False):
+    # Observer writes only its fixed sanitized protocol. No browser log access.
+    process = subprocess.Popen(['/usr/bin/python3', '/run/rockos-qualification/observe.py',
+                                '--duration', '30', '--environment', 'vm'])
+    try:
+        if plant_session:
+            pid = wait_browser()
+            plant_browser_state(pid)
+            check('normal-session-canaries-created', True)
+        check('shared-observer', process.wait(timeout=150) == 0)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+try:
+    phase = Path('/run/rockos-qualification/phase').read_text().strip()
+    result = property(PREPARE, 'Result')
+    if result in ('success', 'exit-code', 'signal', 'timeout', 'resources', 'protocol'):
+        print('VM STATUS preparation_result=' + result, flush=True)
+    check('packaged-preparation', property(PREPARE, 'ActiveState') == 'active'
+          and property(PREPARE, 'Result') == 'success')
+    check('pid1-mount-namespace', os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+    check('pid1-network-namespace', os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
+    check('disconnected-nic-present', any(p.name != 'lo' for p in Path('/sys/class/net').iterdir()))
+    check('cold-canaries-absent' if phase == 'restart' else 'initial-canaries-absent',
+          not any(p.exists() for p in HOST_PATHS))
+    observe(plant_session=phase == 'lifecycle')
+    clean('normal-cleanup')
+    if phase == 'lifecycle':
+        pid = start()
+        check('fresh-after-normal-canaries-absent', not any(p.exists() for p in session_canaries(pid)))
+        plant_browser_state(pid)
+        check('crash-session-canaries-created', True)
+        main_pid = int(property(SESSION, 'MainPID'))
+        check('crash-target-is-cage', main_pid > 1 and os.readlink('/proc/' + str(main_pid) + '/exe') == '/usr/bin/cage')
+        os.kill(main_pid, signal.SIGKILL)
+        clean('forced-crash-cleanup')
+        check('forced-crash-recorded', property(SESSION, 'Result') == 'signal'
+              and property(SESSION, 'ExecMainStatus') == str(signal.SIGKILL))
+        pid = start()
+        check('fresh-after-crash-canaries-absent', not any(p.exists() for p in session_canaries(pid)))
+        command(['systemctl', 'stop', PREPARE])
+        clean('restarted-session-cleanup')
+        plant(HOST_PATHS)
+        check('cold-canaries-created', all(p.is_file() for p in HOST_PATHS))
+    print('VM PASS', flush=True)
+except Exception:
+    print('VM FAIL', flush=True)
+finally:
+    try:
+        command(['systemctl', 'stop', PREPARE], check=False)
+    except Exception:
+        pass
+    print('VM END', flush=True)
+    subprocess.run(['systemctl', 'poweroff', '--no-block'], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10)
+'''
+
+UNIT = '''[Unit]
+Description=RockOS disconnected VM qualification (not native evidence)
+After=rockos-kiosk-session.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /run/rockos-qualification/vm.py
+TimeoutStartSec=900
+LimitCORE=0
+StandardOutput=tty
+StandardError=null
+TTYPath=/dev/ttyAMA0
+'''
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def regular(path):
+    require(stat.S_ISREG(path.lstat().st_mode), 'Required input must be a nonsymlink regular file')
+    return path
+
+
+def digest(path):
+    with regular(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def descriptor_digest(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(os.dup(fd), 'rb') as stream:
+        result = hashlib.file_digest(stream, 'sha256').hexdigest()
+    os.lseek(fd, 0, os.SEEK_SET)
+    return result
+
+
+def safe_path(path):
+    path = path.absolute()
+    require('..' not in path.parts, 'Parent path traversal is not allowed')
+    for parent in reversed((path, *path.parents)):
+        require(not parent.is_symlink(), 'Symlink paths are not allowed')
+    return path
+
+
+def write_new(path, content):
+    with path.open('xb') as stream:
+        stream.write(content)
+
+
+def module_inputs(root):
+    dependency_file = regular(root / 'modules.dep')
+    dependencies = {}
+    for line in dependency_file.read_text().splitlines():
+        name, values = line.split(':', 1)
+        dependencies[name] = values.split()
+    ordered = []
+    visiting = set()
+
+    def add(name):
+        require(name in dependencies and name not in visiting, 'Invalid module dependency')
+        if name in ordered:
+            return
+        visiting.add(name)
+        for dependency in dependencies[name]:
+            add(dependency)
+        visiting.remove(name)
+        regular(root / name)
+        ordered.append(name)
+
+    # ext4 requests its metadata-checksum crypto driver dynamically; modules.dep
+    # does not express that dependency, and this minimal initramfs has no modprobe.
+    for stem in ('virtio_mmio', 'virtio_blk', 'crc32c_generic', 'ext4', 'virtio_net'):
+        matches = list(root.rglob(stem + '.ko.xz'))
+        require(len(matches) == 1, 'Required VM module is not unique')
+        add(str(matches[0].relative_to(root)))
+    return [(root / name, lzma.decompress((root / name).read_bytes())) for name in ordered]
+
+
+def archive(builder, modules, busybox, observer, root_uuid, phase):
+    entries = {}
+
+    def add(name, body=b'', mode=stat.S_IFREG | 0o644):
+        for parent in reversed(Path(name).parents):
+            if str(parent) != '.':
+                entries.setdefault(str(parent), (b'', stat.S_IFDIR | 0o755))
+        entries[name] = (body, mode)
+
+    for directory in ('bin', 'dev', 'proc', 'sys', 'run', 'newroot'):
+        add(directory, mode=stat.S_IFDIR | 0o755)
+    add('bin/busybox', busybox.read_bytes(), stat.S_IFREG | 0o755)
+    for applet in ('sh', 'mount', 'insmod', 'cat', 'sleep', 'switch_root', 'cp', 'mkdir'):
+        add('bin/' + applet, b'busybox', stat.S_IFLNK | 0o777)
+    commands = []
+    for index, (_, body) in enumerate(modules):
+        name = 'modules/' + str(index) + '.ko'
+        add(name, body)
+        commands.append('insmod /' + name + ' || fail module-' + str(index))
+    add('seed/run/rockos-qualification/observe.py', observer.read_bytes())
+    add('seed/run/rockos-qualification/vm.py', GUEST.encode())
+    add('seed/run/rockos-qualification/prepare.py', PREPARE.encode())
+    add('seed/run/rockos-qualification/phase', (phase + '\n').encode())
+    unit_root = 'seed/run/systemd/system/'
+    add(unit_root + 'rockos-vm-qualification.service', UNIT.encode())
+    add(unit_root + 'rockos-kiosk.target.wants/rockos-vm-qualification.service',
+        b'../rockos-vm-qualification.service', stat.S_IFLNK | 0o777)
+    add(unit_root + 'rockos-kiosk-prepare.service.d/qualification.conf', b'''[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /run/rockos-qualification/prepare.py
+TimeoutStartSec=180
+StandardOutput=tty
+TTYPath=/dev/ttyAMA0
+''')
+    add(unit_root + 'rockos-kiosk-session.service.d/qualification.conf', b'''[Service]
+ExecStart=
+ExecStart=/usr/bin/cage -- /usr/bin/python3 /opt/rockos-session/launcher _browser
+Environment=WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1
+''')
+    init = '''#!/bin/busybox sh
+export PATH=/bin
+fail() { echo "VM INIT FAIL $1"; while :; do sleep 60; done; }
+mount -t devtmpfs -o nosuid devtmpfs /dev || fail dev-mount
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc-mount
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys-mount
+mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail run-mount
+''' + '\n'.join(commands) + '''
+attempt=0
+while [ ! -b /dev/vda2 ]; do
+    [ "$attempt" -lt 30 ] || fail root-device
+    sleep 1
+    attempt=$((attempt + 1))
+done
+mount -t ext4 -o ro,noload /dev/vda2 /newroot || fail root-mount
+[ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "''' + root_uuid + '''" ] || fail root-identity
+[ "$(cat /newroot/etc/rockos/profile)" = standalone-development ] || fail root-profile
+cp -a /seed/run/. /run/ || fail ram-stage
+mount --move /proc /newroot/proc || fail proc-move
+mount --move /sys /newroot/sys || fail sys-move
+mount --move /run /newroot/run || fail run-move
+mount --move /dev /newroot/dev || fail dev-move
+exec switch_root /newroot /sbin/init
+fail switch-root
+'''
+    add('init', init.encode(), stat.S_IFREG | 0o755)
+    records = [builder.cpio_entry(name, body, mode, index)
+               for index, (name, (body, mode)) in enumerate(entries.items(), 1)]
+    records += [builder.cpio_entry('dev/console', b'', stat.S_IFCHR | 0o600, len(records) + 1, 1),
+                builder.cpio_entry('TRAILER!!!', b'', stat.S_IFREG, len(records) + 2)]
+    return gzip.compress(b''.join(records), mtime=0)
+
+
+PROTOCOL = re.compile(
+    r'(?:QUALIFICATION (?:BEGIN environment=vm duration_seconds=30|'
+    r'HASH html_sha256=bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d|'
+    r'CHECK [a-zA-Z0-9_-]+ (?:PASS|FAIL)|(?:METRIC|LIMIT) [a-zA-Z0-9_-]+=[0-9]+(?:\.[0-9]+)?|'
+    r'NOTE (?:process_presence_is_not_ui_ready_latency|no_secure_ram_erasure_or_production_offline_certification)|'
+    r'PASS|FAIL|END)|VM (?:CHECK [a-z0-9-]+ (?:PASS|FAIL)|PASS|FAIL|END|'
+    r'CANARY FAIL index=[0-9]+ errno=[0-9]+|'
+    r'STATUS preparation_result=(?:success|exit-code|signal|timeout|resources|protocol)|'
+    r'PREPARE FAIL (?:installation|mount-policy|persistence-policy|network-policy|account-policy|'
+    r'application-integrity|display|session-preparation)|'
+    r'INIT FAIL (?:module-[0-9]+|(?:dev|proc|sys|run|root)-mount|root-device|root-identity|'
+    r'root-profile|ram-stage|(?:proc|sys|run|dev)-move|switch-root)))')
+
+
+def run_vm(qemu, libraries, kernel, initrd, image_fd, output, phase):
+    command = [str(qemu), '-machine', 'virt', '-accel', 'tcg', '-cpu', 'max',
+               '-m', '2048', '-smp', '2', '-nodefaults', '-display', 'none',
+               '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-net', 'none',
+               '-device', 'virtio-net-device', '-kernel', str(kernel), '-initrd', str(initrd),
+               '-append', 'console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip panic=1 systemd.show_status=no',
+               '-drive', 'if=none,id=sd,format=raw,snapshot=on,file=/proc/self/fd/' + str(image_fd),
+               '-device', 'virtio-blk-device,drive=sd']
+    environment = os.environ.copy()
+    environment['LD_LIBRARY_PATH'] = str(libraries)
+    environment['TMPDIR'] = str(output)
+    lines = []
+    discarded = 0
+    timed_out = False
+    init_failed = False
+    started = time.monotonic()
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, env=environment,
+                               pass_fds=(image_fd,), start_new_session=True)
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    pending = b''
+    try:
+        while selector.get_map() and not init_failed:
+            if time.monotonic() - started > TIMEOUT:
+                timed_out = True
+                break
+            for key, _ in selector.select(timeout=0.5):
+                data = os.read(key.fileobj.fileno(), 65536)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    continue
+                pending += data
+                while b'\n' in pending:
+                    raw, pending = pending.split(b'\n', 1)
+                    # Accept exact fixed protocol only, never arbitrary console data.
+                    text = raw.decode('ascii', errors='replace').strip('\r')
+                    if len(text) <= 256 and PROTOCOL.fullmatch(text) and len(lines) < 4096:
+                        lines.append(text)
+                        if text.startswith('VM INIT FAIL '):
+                            init_failed = True
+                    else:
+                        discarded += 1
+                if len(pending) > 4096:
+                    pending = b''
+                    discarded += 1
+        if not timed_out and not init_failed:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        selector.close()
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        process.stdout.close()
+    write_new(output / (phase + '.log'), ('\n'.join(lines) + '\n').encode())
+    required = {'VM PASS', 'VM END', 'QUALIFICATION PASS', 'QUALIFICATION END',
+                'VM CHECK normal-cleanup PASS', 'VM CHECK normal-cleanup-no-restart PASS',
+                'VM CHECK packaged-preparation PASS', 'VM CHECK disconnected-nic-present PASS'}
+    if phase == 'lifecycle':
+        required.update({'VM CHECK fresh-after-normal-canaries-absent PASS',
+                         'VM CHECK forced-crash-cleanup PASS', 'VM CHECK forced-crash-cleanup-no-restart PASS',
+                         'VM CHECK forced-crash-recorded PASS', 'VM CHECK fresh-after-crash-canaries-absent PASS',
+                         'VM CHECK cold-canaries-created PASS'})
+    else:
+        required.add('VM CHECK cold-canaries-absent PASS')
+    passed = (not timed_out and process.returncode == 0 and required.issubset(lines)
+              and not any(line.endswith('FAIL') for line in lines))
+    measurements = {}
+    limits = {}
+    for line in lines:
+        if line.startswith(('QUALIFICATION METRIC ', 'QUALIFICATION LIMIT ')):
+            prefix, value = line.rsplit(' ', 1)
+            name, number = value.split('=', 1)
+            target = measurements if prefix.endswith('METRIC') else limits
+            target[name] = float(number) if '.' in number else int(number)
+    return {'phase': phase, 'verdict': 'PASS' if passed else 'FAIL',
+            'timeout': timed_out, 'qemu_returncode': process.returncode,
+            'elapsed_host_seconds': round(time.monotonic() - started, 3),
+            'discarded_nonprotocol_lines': discarded, 'records': lines,
+            'vm_measurements_not_native': measurements, 'observer_limits': limits,
+            'missing_required_records': sorted(required.difference(lines))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path)
+    parser.add_argument('--sha256', required=True)
+    parser.add_argument('--output-dir', required=True, type=Path)
+    args = parser.parse_args()
+    require(re.fullmatch('[0-9a-f]{64}', args.sha256), 'Expected lowercase SHA-256 required')
+    require(os.geteuid() != 0, 'Run without sudo/root')
+    image = safe_path(args.image)
+    output = safe_path(args.output_dir)
+    require(any(output.is_relative_to(BASE / root) for root in ('artifacts', 'build')),
+            'Output must be below the repository ignored artifacts/ or build/ directory')
+    require(output.parent.is_dir() and not os.path.lexists(output), 'New output directory with existing parent required')
+    regular(image)
+    tools = BASE / 'artifacts/standalone-smoke-tools'
+    qemu = regular(tools / 'usr/bin/qemu-system-aarch64')
+    libraries = tools / 'usr/lib/x86_64-linux-gnu'
+    kernels = list((BASE / 'artifacts/standalone-smoke-kernel/boot').glob('vmlinuz-*'))
+    require(len(kernels) == 1, 'Exactly one retained VM kernel required')
+    source_kernel = regular(kernels[0])
+    modules = module_inputs(BASE / 'artifacts/standalone-smoke-kernel/lib/modules' / source_kernel.name.removeprefix('vmlinuz-'))
+    busybox = regular(BASE / 'artifacts/sd-vendor-inputs/busybox-arm64')
+    observer = regular(BASE / 'scripts/rockos-qualify')
+    builder_path = regular(BASE / 'scripts/build-sd-image')
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader('sd_builder', str(builder_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    builder = importlib.util.module_from_spec(spec)
+    loader.exec_module(builder)
+    fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size == ROOT_OFFSET + ROOT_SIZE,
+                'Expected complete normal SD image geometry required')
+        require(descriptor_digest(fd) == args.sha256, 'Input image SHA-256 mismatch')
+        mbr = os.pread(fd, 512, 0)
+        require(mbr[510:512] == b'\x55\xaa' and struct.unpack_from('<I', mbr, 470)[0] * 512 == ROOT_OFFSET,
+                'Unexpected root partition offset')
+        superblock = os.pread(fd, 1024, ROOT_OFFSET + 1024)
+        require(superblock[56:58] == b'\x53\xef', 'Expected ext4 root superblock')
+        root_uuid = str(uuid.UUID(bytes=superblock[104:120]))
+        output.mkdir(mode=0o700)
+        manifest = {'schema': 1, 'environment': 'qemu-arm64-headless-not-native', 'verdict': 'FAIL',
+                    'image_sha256': args.sha256, 'image_bytes': info.st_size,
+                    'image_unchanged': False, 'overrides': OVERRIDES, 'boots': [],
+                    'limits': {'guest_timeout_seconds': TIMEOUT, 'guest_memory_mib': 2048,
+                               'guest_vcpus': 2, 'observer_duration_seconds': 30},
+                    'claims_excluded': ['native hardware/display/touch', 'UI-ready latency',
+                                        'native resource acceptance', 'production offline certification',
+                                        'secure RAM erasure', 'physical power-loss acceptance'],
+                    'inputs': {'observer_sha256': digest(observer), 'runner_sha256': digest(Path(__file__)),
+                               'kernel_sha256': digest(source_kernel), 'qemu_sha256': digest(qemu),
+                               'busybox_sha256': digest(busybox), 'builder_sha256': digest(builder_path),
+                               'modules': {str(p.relative_to(BASE)): digest(p) for p, _ in modules}}}
+        try:
+            kernel_data = source_kernel.read_bytes()
+            if kernel_data.startswith(b'\x1f\x8b'):
+                kernel_data = gzip.decompress(kernel_data)
+            require(kernel_data[56:60] == b'ARM\x64', 'Expected ARM64 kernel image')
+            kernel = output / 'Image'
+            write_new(kernel, kernel_data)
+            for phase in ('lifecycle', 'restart'):
+                initrd = output / (phase + '.cpio.gz')
+                body = archive(builder, modules, busybox, observer, root_uuid, phase)
+                write_new(initrd, body)
+                manifest.setdefault('initramfs_sha256', {})[phase] = hashlib.sha256(body).hexdigest()
+                result = run_vm(qemu, libraries, kernel, initrd, fd, output, phase)
+                manifest['boots'].append(result)
+                if result['verdict'] != 'PASS':
+                    break
+            unchanged_hash = descriptor_digest(fd) == args.sha256
+            current = image.stat()
+            manifest['image_unchanged'] = unchanged_hash and all(
+                getattr(current, field) == getattr(info, field)
+                for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+            if (manifest['image_unchanged'] and len(manifest['boots']) == 2
+                    and all(x['verdict'] == 'PASS' for x in manifest['boots'])):
+                manifest['verdict'] = 'PASS'
+        except (Exception, KeyboardInterrupt):
+            manifest['failure'] = 'Host orchestration failed or interrupted; raw diagnostics suppressed'
+            manifest['image_unchanged'] = descriptor_digest(fd) == args.sha256
+        finally:
+            write_new(output / 'verdict.json', (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode())
+        print('VM QUALIFICATION ' + manifest['verdict'])
+        return 0 if manifest['verdict'] == 'PASS' else 1
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Exception, KeyboardInterrupt):
+        print('VM QUALIFICATION FAIL: invalid input or unavailable prerequisite; no raw diagnostics retained.', file=sys.stderr)
+        sys.exit(1)

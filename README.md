@@ -176,6 +176,43 @@ basic native trial. EntropyLab remains byte-for-byte unchanged; raw browser logs
 remain suppressed, with no SSH/login fallback. See
 [native acceptance, reproduction and next gates](docs/vendor-runtime-smoke.md#native-sd-application-and-touch-acceptance--2026-10-31).
 
+### Standalone qualification (development only)
+
+The normal image above remains the accepted rollback. The qualification tools
+do not flash cards or modify eMMC. Use public vectors only; neither a VM pass
+nor a diagnostic report is production/offline certification.
+
+```sh
+scripts/qualify-sd-vm \
+  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
+  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
+  --output-dir artifacts/qualification-vm-new
+
+TMPDIR=/dev/shm scripts/build-sd-qualification \
+  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
+  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
+  --output artifacts/rockos-m1s-qualification-new.img
+```
+
+Run unprivileged with new output paths. The VM command requires the retained
+ARM64 kernel/modules and QEMU tools under `artifacts/standalone-smoke-*`;
+it records exact fixture overrides and sanitized verdicts in its output directory.
+The builder requires `debugfs`/`e2fsck`, the source's adjacent manifest and
+about 2.3 GB temporary space plus a complete output image. `TMPDIR` may select
+RAM-backed staging when sufficient memory is available; its path must contain
+only letters, digits, `/`, `_`, `-` and `.`.
+
+The diagnostic changes only boot-initramfs contents and ext2 allocation metadata.
+It stages an observer in RAM, leaves the application/root/kernel/DTB unchanged,
+and stops the session after 120 seconds or normal End Session. The service has
+an independent 345-second fail-safe. A compact status/resource page is replayed
+after compositor shutdown. Process timing is not visible-app readiness.
+Native display/report, sustained workload and controlled power-loss acceptance
+still require an operator trial. Do not overwrite the working card until that
+trial is coordinated and the target is freshly identified.
+
+See the [acceptance matrix and evidence limits](docs/vendor-runtime-smoke.md#standalone-policyresource-qualification-preparation--2026-11-01).
+
 
 Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
 

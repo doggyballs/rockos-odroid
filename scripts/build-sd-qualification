@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Derive an unflashed diagnostic image by changing only its boot initramfs."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import runpy
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+
+BASE = Path(__file__).resolve().parent.parent
+CONVENTIONS = runpy.run_path(str(BASE / 'scripts/build-sd-image'))
+BOOT_OFFSET, BOOT_SIZE, ROOT_OFFSET, ROOT_SIZE = (
+    CONVENTIONS[name] for name in ('BOOT_OFFSET', 'BOOT_SIZE', 'ROOT_OFFSET', 'ROOT_SIZE'))
+CPIO_ENTRY = CONVENTIONS['cpio_entry']
+MIB = 1024 * 1024
+BOOT_FILES = ('Image', 'rk3566-odroid-m1s.dtb', 'initrd.img', 'boot.cmd', 'boot.scr')
+PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def regular(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise RuntimeError('Only regular non-symlink input files are accepted')
+    return os.fdopen(descriptor, 'rb')
+
+
+def digest(stream, offset=0, size=None):
+    stream.seek(offset)
+    result = hashlib.sha256()
+    remaining = size
+    while remaining is None or remaining:
+        chunk = stream.read(4 * MIB if remaining is None else min(4 * MIB, remaining))
+        if not chunk:
+            require(remaining is None, 'Truncated input region')
+            break
+        result.update(chunk)
+        if remaining is not None:
+            remaining -= len(chunk)
+    return result.hexdigest()
+
+
+def file_digest(path):
+    with regular(path) as stream:
+        return digest(stream)
+
+
+def bounded_json(path):
+    with regular(path) as stream:
+        value = stream.read(MIB + 1)
+    require(len(value) <= MIB, 'Manifest exceeds size bound')
+    return json.loads(value)
+
+
+def run(args):
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=180)
+
+
+def extract_region(source, path, offset, length):
+    source.seek(offset)
+    with path.open('xb') as output:
+        remaining = length
+        while remaining:
+            data = source.read(min(4 * MIB, remaining))
+            require(data, 'Truncated image')
+            output.write(data)
+            remaining -= len(data)
+
+
+def dump(filesystem, name, destination):
+    # All debugfs paths are fixed names or our private whitespace-free temp paths.
+    run(['debugfs', '-R', 'dump ' + name + ' ' + str(destination), str(filesystem)])
+    require(destination.is_file(), 'Filesystem member extraction failed')
+
+
+def filesystem_uuid(path):
+    with regular(path) as stream:
+        stream.seek(1024 + 56)
+        require(stream.read(2) == b'\x53\xef', 'Not an ext filesystem')
+        stream.seek(1024 + 104)
+        return str(uuid.UUID(bytes=stream.read(16)))
+
+
+def unpack_initrd(data):
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+        archive = stream.read(32 * MIB + 1)
+    require(len(archive) <= 32 * MIB, 'Initramfs exceeds bounded size')
+    records = []
+    names = set()
+    offset = 0
+    while True:
+        start = offset
+        header = archive[offset:offset + 110]
+        require(len(header) == 110 and header[:6] == b'070701', 'Expected newc initramfs')
+        fields = [int(header[6 + i * 8:14 + i * 8], 16) for i in range(13)]
+        mode, uid, gid, size, namesize = fields[1], fields[2], fields[3], fields[6], fields[11]
+        require(0 < namesize <= 512 and uid == gid == 0, 'Unexpected initramfs ownership/name')
+        offset += 110
+        raw_name = archive[offset:offset + namesize]
+        require(len(raw_name) == namesize and raw_name.endswith(b'\0'), 'Invalid cpio name')
+        name = raw_name[:-1].decode('ascii')
+        require(name not in names and not PurePosixPath(name).is_absolute() and
+                '..' not in PurePosixPath(name).parts, 'Unsafe or duplicate cpio member')
+        names.add(name)
+        offset = (offset + namesize + 3) & ~3
+        body = archive[offset:offset + size]
+        require(len(body) == size, 'Truncated cpio member')
+        offset = (offset + size + 3) & ~3
+        if name == 'TRAILER!!!':
+            require(not any(archive[offset:]), 'Unexpected concatenated initramfs')
+            break
+        records.append((name, body, mode, archive[start:offset]))
+    return records
+
+
+def diagnostic_initrd(data, manifest):
+    records = unpack_initrd(data)
+    members = {name: (body, mode) for name, body, mode, _raw in records}
+    require('init' in members and 'root-uuid' in members, 'Missing fixed boot identity')
+    init = members['init'][0]
+    require(hashlib.sha256(init).hexdigest() == manifest['init_sha256'], 'Init manifest mismatch')
+    require(init == (BASE / 'config/sd/init').read_bytes(), 'Unsupported init convention')
+    require(members['root-uuid'][0].decode().strip() == manifest['root_uuid'], 'Init root UUID mismatch')
+    anchor = b'mount --move /proc /newroot/proc || fail proc-move\n'
+    require(init.count(anchor) == 1, 'Unsupported switch_root sequence')
+    stage = b'''# Diagnostic-only, RAM-backed observer; immutable root/startup remain unchanged.
+/bin/busybox mkdir -p /run/rockos-qualification /run/systemd/system/rockos-kiosk.target.wants || fail qualification-directory
+/bin/busybox chmod 0700 /run/rockos-qualification || fail qualification-mode
+/bin/busybox cp /qualification/observe.py /run/rockos-qualification/observe.py || fail qualification-observer
+/bin/busybox cp /qualification/rockos-qualification.service /run/systemd/system/rockos-qualification.service || fail qualification-unit
+/bin/busybox chmod 0600 /run/rockos-qualification/observe.py || fail qualification-mode
+/bin/busybox chmod 0644 /run/systemd/system/rockos-qualification.service || fail qualification-mode
+/bin/busybox ln -s ../rockos-qualification.service /run/systemd/system/rockos-kiosk.target.wants/rockos-qualification.service || fail qualification-enable
+'''
+    changed_init = init.replace(anchor, stage + anchor)
+    observer = (BASE / 'scripts/rockos-qualify').read_bytes()
+    unit = (BASE / 'config/qualification/rockos-qualification.service').read_bytes()
+    new_records = []
+    for name, _body, mode, raw in records:
+        require(not name.startswith('qualification'), 'Input is already diagnostic')
+        new_records.append(CPIO_ENTRY(name, changed_init, mode, len(records) + 1)
+                           if name == 'init' else raw)
+    for index, (name, body, mode) in enumerate((
+            ('qualification', b'', stat.S_IFDIR | 0o700),
+            ('qualification/observe.py', observer, stat.S_IFREG | 0o600),
+            ('qualification/rockos-qualification.service', unit, stat.S_IFREG | 0o644),
+            ('TRAILER!!!', b'', stat.S_IFREG | 0o644)), len(records) + 2):
+        new_records.append(CPIO_ENTRY(name, body, mode, index))
+    return gzip.compress(b''.join(new_records), mtime=0), {
+        'observer_sha256': hashlib.sha256(observer).hexdigest(),
+        'unit_sha256': hashlib.sha256(unit).hexdigest(),
+        'original_init_sha256': hashlib.sha256(init).hexdigest(),
+        'diagnostic_init_sha256': hashlib.sha256(changed_init).hexdigest()}
+
+
+def assemble(args):
+    require(os.geteuid() != 0, 'Run unprivileged, never sudo or against a block device')
+    os.umask(0o077)
+    source_path, output = args.image.absolute(), args.output.absolute()
+    require(re.fullmatch('[0-9a-f]{64}', args.sha256) is not None, 'Expected lowercase SHA256')
+    require(output.parent.is_dir(), 'Output directory must already exist')
+    require(not os.path.lexists(output) and not os.path.lexists(str(output) + '.json'),
+            'Refusing to overwrite image or adjacent manifest')
+    manifest_path = Path(str(source_path) + '.json')
+    manifest = bounded_json(manifest_path)
+    expected_partitions = [{'offset': BOOT_OFFSET, 'bytes': BOOT_SIZE, 'fstype': 'ext2'},
+                           {'offset': ROOT_OFFSET, 'bytes': ROOT_SIZE, 'fstype': 'ext4'}]
+    require(manifest['schema_version'] == 1 and manifest['sha256'] == args.sha256 and
+            manifest['bytes'] == ROOT_OFFSET + ROOT_SIZE and
+            manifest['partitions'] == expected_partitions and
+            manifest['runtime_profile'] == 'standalone-development', 'Unsupported source manifest')
+    require(set(manifest['boot_files_sha256']) == set(BOOT_FILES), 'Unsupported boot file manifest')
+    # Temporary paths are controlled because debugfs has its own command parser.
+    # Avoid imposing restrictions on user-supplied image/output names.
+    with regular(source_path) as source, tempfile.TemporaryDirectory(prefix='rockos-qual-') as directory:
+        require(re.fullmatch(r'[-/A-Za-z0-9_.]+', directory), 'Temporary path must be debugfs-safe')
+        require(os.fstat(source.fileno()).st_size == manifest['bytes'], 'Image size mismatch')
+        require(digest(source) == args.sha256, 'Source SHA256 mismatch')
+        source.seek(0)
+        mbr = source.read(512)
+        require(mbr[510:] == b'\x55\xaa' and mbr[478:510] == bytes(32), 'Unsupported MBR')
+        require(f'{struct.unpack_from("<I", mbr, 440)[0]:08x}' == manifest['mbr_disk_id'], 'MBR identity mismatch')
+        for index, (offset, size) in enumerate(((BOOT_OFFSET, BOOT_SIZE), (ROOT_OFFSET, ROOT_SIZE))):
+            entry = struct.unpack_from('<B3sB3sII', mbr, 446 + 16 * index)
+            require(entry[0] == (0x80 if index == 0 else 0) and entry[2] == 0x83 and
+                    entry[4:] == (offset // 512, size // 512), 'Unsupported partition geometry')
+        prefix_hash = digest(source, 0, BOOT_OFFSET)
+        root_hash = digest(source, ROOT_OFFSET, ROOT_SIZE)
+        for region in manifest['inputs']['firmware_regions']:
+            require(512 <= region['offset'] and region['offset'] + region['length'] <= BOOT_OFFSET,
+                    'Firmware region outside prefix')
+            require(digest(source, region['offset'], region['length']) == region['sha256'],
+                    'Firmware manifest mismatch')
+        work = Path(directory)
+        boot, root = work / 'boot.ext2', work / 'root.ext4'
+        extract_region(source, boot, BOOT_OFFSET, BOOT_SIZE)
+        extract_region(source, root, ROOT_OFFSET, ROOT_SIZE)
+        for filesystem, identity in ((boot, manifest['boot_uuid']), (root, manifest['root_uuid'])):
+            require(filesystem_uuid(filesystem) == identity, 'Filesystem UUID mismatch')
+            run(['e2fsck', '-fn', str(filesystem)])
+        dump(root, '/etc/rockos/boot-root-uuid', work / 'root-uuid')
+        require((work / 'root-uuid').read_text().strip() == manifest['root_uuid'], 'Installed root identity mismatch')
+        dump(root, '/usr/share/rockos/runtime-manifest.json', work / 'runtime.json')
+        dump(root, '/opt/rockos-dev/release.json', work / 'release.json')
+        runtime, release = bounded_json(work / 'runtime.json'), bounded_json(work / 'release.json')
+        require(runtime['profile'] == manifest['runtime_profile'] and
+                runtime['application_measured_sha256'] == PIN and release['html_sha256'] == PIN and
+                runtime['application'] == release, 'Runtime/application manifest mismatch')
+        # Root verification is complete; release staging space before image copy.
+        root.unlink()
+        for name in BOOT_FILES:
+            dump(boot, '/' + name, work / name)
+            require(file_digest(work / name) == manifest['boot_files_sha256'][name], 'Boot file hash mismatch')
+        original_initrd = (work / 'initrd.img').read_bytes()
+        derived_initrd, observer_identity = diagnostic_initrd(original_initrd, manifest)
+        replacement = work / 'diagnostic-initrd.img'
+        replacement.write_bytes(derived_initrd)
+        run(['debugfs', '-w', '-R', 'rm /initrd.img', str(boot)])
+        run(['debugfs', '-w', '-R', 'write ' + str(replacement) + ' /initrd.img', str(boot)])
+        run(['debugfs', '-w', '-R', 'set_inode_field /initrd.img mode 0100644', str(boot)])
+        run(['debugfs', '-w', '-R', 'set_inode_field /initrd.img uid 0', str(boot)])
+        run(['debugfs', '-w', '-R', 'set_inode_field /initrd.img gid 0', str(boot)])
+        run(['e2fsck', '-fn', str(boot)])
+        require(filesystem_uuid(boot) == manifest['boot_uuid'], 'Boot UUID changed')
+        derived_boot = {}
+        for name in BOOT_FILES:
+            dumped = work / ('verified-' + name)
+            dump(boot, '/' + name, dumped)
+            derived_boot[name] = file_digest(dumped)
+            expected = hashlib.sha256(derived_initrd).hexdigest() if name == 'initrd.img' else manifest['boot_files_sha256'][name]
+            require(derived_boot[name] == expected, 'Boot mutation verification failed')
+        # Publish by hard link only after every check; never replace an existing path.
+        with tempfile.TemporaryDirectory(prefix='.rockos-qualification-', dir=output.parent) as publishing:
+            image = Path(publishing) / 'image'
+            source.seek(0)
+            with image.open('xb') as target:
+                shutil.copyfileobj(source, target, 4 * MIB)
+            with image.open('r+b') as target, boot.open('rb') as filesystem:
+                target.seek(BOOT_OFFSET)
+                shutil.copyfileobj(filesystem, target, 4 * MIB)
+                target.flush()
+                os.fsync(target.fileno())
+            with image.open('rb') as target:
+                require(digest(target, 0, BOOT_OFFSET) == prefix_hash and
+                        digest(target, ROOT_OFFSET, ROOT_SIZE) == root_hash and
+                        image.stat().st_size == manifest['bytes'], 'Immutable image regions changed')
+                derived_hash = digest(target)
+            require(digest(source) == args.sha256, 'Source changed during derivation')
+            report = {
+                'schema_version': 1,
+                'qualification': 'DIAGNOSTIC ONLY; unflashed development image; native acceptance remains open',
+                'source_sha256': args.sha256, 'source_manifest_sha256': file_digest(manifest_path),
+                'sha256': derived_hash, 'bytes': manifest['bytes'],
+                'root_uuid': manifest['root_uuid'], 'boot_uuid': manifest['boot_uuid'],
+                'partitions': expected_partitions, 'immutable_prefix_sha256': prefix_hash,
+                'immutable_rootfs_sha256': root_hash,
+                'boot_files_sha256': derived_boot, 'source_boot_files_sha256': manifest['boot_files_sha256'],
+                'diagnostic_inputs': observer_identity, 'builder_sha256': file_digest(Path(__file__)),
+                'checks': {'source_and_derived_boot_e2fsck_fn': True, 'root_e2fsck_fn': True,
+                           'rootfs_and_prefix_byte_identical': True, 'kernel_dtb_boot_scripts_unchanged': True},
+                'observer': {'duration_seconds': 120, 'allowed_duration_seconds': [30, 300],
+                             'service_runtime_max_seconds': 345, 'sample_interval_milliseconds': 500,
+                             'session_memory_limit_bytes': 900 * MIB},
+                'limitations': [
+                    'Only boot initrd contents and ext2 allocation metadata changed; no root startup/policy changes',
+                    'Root-owned observer and unit staged in RAM only; no persistent reports or app instrumentation',
+                    'Observer stops the normal preparation unit at deadline/manual session end; no automatic restart',
+                    'Source hash/manifests bind bytes, not independently authenticated firmware provenance',
+                    'Process-presence timing is not UI-ready latency; sampled memory maximum is not kernel peak',
+                    'Bounded startup/idle/public operator workload only; no complete app-feature acceptance',
+                    'VM evidence is not native hardware, physical power-loss, secure RAM erasure or production offline certification',
+                    'No flashing, block devices, eMMC changes, credentials, login service or recovery changes'],
+            }
+            report_path = Path(publishing) / 'manifest.json'
+            report_path.write_text(json.dumps(report, indent=2) + '\n')
+            os.chmod(image, 0o644)
+            os.chmod(report_path, 0o644)
+            os.link(report_path, str(output) + '.json')
+            try:
+                os.link(image, output)
+            except BaseException:
+                Path(str(output) + '.json').unlink()
+                raise
+    print(json.dumps({'image': str(output), 'sha256': derived_hash,
+                      'qualification': report['qualification']}, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path, help='Regular source image with adjacent .json manifest')
+    parser.add_argument('--sha256', required=True, help='Externally pinned source image SHA256')
+    parser.add_argument('--output', required=True, type=Path, help='New regular diagnostic image; no overwrite')
+    assemble(parser.parse_args())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        print('build-sd-qualification: refused or construction failed; no image published', file=sys.stderr)
+        sys.exit(1)
