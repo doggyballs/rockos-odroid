@@ -16,7 +16,9 @@ Restart=no
 UMask=0077
 LimitCORE=0
 StandardInput=null
-StandardOutput=journal+console
+# Keep detailed records in the volatile journal. Asynchronous console forwarding
+# would scroll away the observer's directly written final tty1 summary.
+StandardOutput=journal
 StandardError=null
 # Deliberately no mount/network/PID namespace: observe PID1's actual policy.
 NoNewPrivileges=yes
