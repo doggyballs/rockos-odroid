@@ -925,3 +925,20 @@ Affected-path smoke: `artifacts/qualification-console-20261103/verdict.json`, PA
 Corrected diagnostic built with all original filesystem/immutable-region checks in 16.11 seconds: `/dev/shm/rockos-m1s-qualification-20261103-console.img`, SHA-256 `a7d11a218cefa7bc06046b1835671da671e3a38aa086514b84c248d55423953b`. Its adjacent manifest records the changed diagnostic-unit identity. Host root had only 2,596,859,904 bytes available, so the new image and staging use RAM rather than filling the disk or deleting unrelated data. This is a temporary host artifact: recreate it after a host reboot using the documented builder, `TMPDIR=/dev/shm` and this output path. The normal rollback image and previously tested diagnostic remain untouched.
 
 Next operator action is a separately guarded reflash when the SD is back in the workstation reader, followed by one idle resource-measurement run and a photo of the compact summary. The prior native policy PASS and 25/27-second observations remain accepted; the purpose is to recover missing resource evidence and verify corrected physical report visibility. No board/card/eMMC writes, remote shell, login fallback or power-loss test occurred during this correction.
+
+### Native idle resource report and physical summary acceptance — 2026-11-04
+
+The operator reported successful write/full readback of the corrected console diagnostic (`a7d11a218cefa7bc06046b1835671da671e3a38aa086514b84c248d55423953b`). Photo `/home/agent/.herdr-web-ui/paste-20261104-035901-466c6d42.jpg` shows the compact summary on the physical display: `QUALIFICATION PASS`, 35 checks, zero failed, and `QUALIFICATION END`. This closes the missing idle-report capture and physical summary-visibility gates for this run; no boot/input checks were rerun by the assistant.
+
+| Photographed field | Value | Interpretation |
+|---|---|---|
+| Observed browser process | 1,792 ms | Relative to observer start; not power-on or visible-page latency |
+| Elapsed | 123,615 ms | Observer run including cleanup, not total power-on time |
+| Session sampled memory maximum | 595,718,144 bytes (568.12 MiB) | Cgroup sampled maximum, not guaranteed peak or browser-only RSS |
+| Kernel memory peak | UNAVAILABLE | No native high-water figure is claimed |
+| Session memory limit | 943,718,400 bytes (900 MiB) | Existing cgroup limit |
+| Session CPU | 25,736,989 microseconds (25.737 CPU-seconds) | Sampled accumulated session CPU; not an idle-only utilization measurement |
+| Samples | 190 | Actual count, not an assumed 500-ms effective cadence |
+| System available memory sampled minimum | 1,683,947,520 bytes (1,605.94 MiB) | System MemAvailable; not additive with cgroup memory accounting |
+
+This is one bounded native startup/idle baseline with the diagnostic observer present. The prior operator observations of initial page at about 25 seconds and warning at 27 seconds from power-on remain separate evidence. No additional timing or workload interaction is inferred from this photograph. Full workloads, true memory peak, native crash/reboot canary persistence, controlled power loss and production offline/security acceptance remain open. Preserve the current SD; the next gate is a defined public-workload measurement, not another report-format reflash.
