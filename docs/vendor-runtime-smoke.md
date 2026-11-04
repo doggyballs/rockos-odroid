@@ -942,3 +942,34 @@ The operator reported successful write/full readback of the corrected console di
 | System available memory sampled minimum | 1,683,947,520 bytes (1,605.94 MiB) | System MemAvailable; not additive with cgroup memory accounting |
 
 This is one bounded native startup/idle baseline with the diagnostic observer present. The prior operator observations of initial page at about 25 seconds and warning at 27 seconds from power-on remain separate evidence. No additional timing or workload interaction is inferred from this photograph. Full workloads, true memory peak, native crash/reboot canary persistence, controlled power loss and production offline/security acceptance remain open. Preserve the current SD; the next gate is a defined public-workload measurement, not another report-format reflash.
+
+### Native UI workload acceptance and public PSBT procedure — 2026-11-04
+
+Operator confirmed exactly one minute of tab switching/scrolling with no noticed lag or freezing. Photo `/home/agent/.herdr-web-ui/paste-20261104-041328-2def21f3.jpg` shows PASS, 35 checks/zero failures, 194 samples, 123,422 ms observer elapsed, 594,280,448 bytes sampled maximum session memory, 943,718,400-byte limit, unavailable kernel peak, and 1,683,218,432-byte sampled minimum system MemAvailable. Enlarging the original photo confirms CPU **80,063,848 microseconds (80.063848 CPU-seconds)**; the earlier chat answer incorrectly transcribed this as 8.006 seconds. The correction does not alter the policy PASS or responsiveness report. CPU includes startup and the observation window, not only the interaction minute. This is a light UI workload, not transaction processing.
+
+The operator previously reported an interrupted run/power cut and apparent non-boot; the later successful diagnostic and responsiveness report do not establish its cause or qualify power-loss recovery. Suspected board USB-C connection trouble is an operator hypothesis, not a verified hardware diagnosis. Prefer leaving the board connector seated and switching the adapter at a rated switched outlet after diagnostic completion; that remains a power cut, not an OS shutdown.
+
+#### Public PSBT workload P15-PSBT-01
+
+Reuse existing `entropylab-osk-v1/test/fixtures/psbt/locktime-rbf.b64`, already exercised in the earlier Ubuntu harness, without importing any fork application code. It is a synthetic unsigned fixture with a deliberately fictitious all-`ff` previous txid, not a transaction to fund, sign or broadcast. Binary length 187 bytes; SHA-256 `4dd0ad4f5eb5658fa2e09c5c3307a852a4ad66f132b72e7647c2f86679455440`. Keyboard input is 252 case-sensitive base64 characters; these tested line breaks are optional:
+
+```text
+cHNidP8BAFICAAAAAf//////////////////////////////////////////BQA
+AAAD9////AUCcAAAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9ZQ+AwAAAEBHx
+CkAAAAAAAAFgAUBq/Ua839Iu+UrBIqoR8kEkSjfswiBgLGBH+UQe19bTBFQG6Vw
+HzYXHeOS4zvPKerrAm5XHCe5RgSNFZ4VAAAgAAAAIAAAACAAAAAAAcAAAAAAA==
+```
+
+Independent host byte decoding consumed every PSBT byte and established: transaction version 2; one input, previous output index 5, sequence 4,294,967,293; one output; locktime 850,000; witness-UTXO claimed input 42,000 sats; output 40,000 sats; arithmetic difference 2,000 sats. Input script `001406afd46bcdfd22ef94ac122aa11f241244a37ecc`; output script `0014751e76e8199196d454941c45d1b3a323f1433bd6`. No previous transaction or chain validation is implied.
+
+Workstation smoke used the exact release HTML, freshly verified SHA-256 `bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`, in installed Chromium. Actual keyboard events entered all four lines into the visible editor with browser offline emulation enabled. Load succeeded; rendered values matched the independent decode. Five cycles of output amount 40,000 → 39,000 → 40,000 produced fees 2,000 → 3,000 → 2,000 sats. Exported base64 was decoded in memory: the 39,000 version differed only at the expected unsigned-transaction amount bytes, and each restoration matched the original input byte-for-byte. The application retained its unverified-claim disclaimer and ANALYSIS INCOMPLETE result. Screenshots verified the actual 1024×600 editor surface; no app internals were invoked to bypass parsing. Browser tab/process and disposable profile were removed. This is workstation functional evidence, not native workload acceptance or whole-appliance offline proof.
+
+Native procedure, same current diagnostic SD and physical keyboard:
+
+1. Have the exact public text ready before powering on; leave Ethernet/OTG disconnected and do not expose transfer media. Do not assume the workstation clipboard is available on the ODROID. No seed/private-key input is needed.
+2. Boot, acknowledge the warning, select **PSBT → PSBT Editor**, and enter the text in **PSBT v0 (base64 or hex)**. Select **Load PSBT**, not Upload File.
+3. Confirm one input/one output, 42,000-sat claimed input, 40,000-sat output and 2,000-sat claimed fee. Incomplete/unverified warnings are expected; stop if the values differ.
+4. In the output diagram's sats box, use select-all to replace `40000` with `39000`; expect a 3,000-sat fee. Restore `40000`; expect 2,000 sats. Perform five pairs if time permits, counting only completed pairs.
+5. Let the diagnostic finish automatically. Send the compact resource report, completed pair count and any lag/error observations; photograph transaction values too if practical without rushing.
+
+The existing observer still has a 120-second window starting before the warning. Entry of 252 mixed-case characters is the practical constraint; workstation automated typing does not establish that the operator can finish in time. An automatic stop during entry is an incomplete workload, not a parser/performance failure. If keyboard transcription cannot fit, coordinate a longer diagnostic window rather than weakening confinement, adding USB storage/remote access, substituting an unverified shorter vector or silently claiming workload coverage. No native PSBT run, new SD build/reflash, export-to-media test or signing acceptance occurred in this preparation.
