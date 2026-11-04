@@ -211,6 +211,18 @@ Native display/report, sustained workload and controlled power-loss acceptance
 still require an operator trial. Do not overwrite the working card until that
 trial is coordinated and the target is freshly identified.
 
+For the fixed public PSBT workload, add `--public-psbt` to both commands and use
+distinct output paths. The native diagnostic then observes for **300 seconds**,
+with the same 345-second fail-safe; the VM still uses 30-second observation
+windows for lifecycle checks. A guarded preparation hook creates only the pinned
+187-byte `public.psbt` in the existing RAM-backed, read-only browser payload.
+No application/launcher changes or transfer-media access are added. The default
+idle diagnostic has no staged fixture.
+
+In **PSBT → PSBT Editor → Upload .psbt File**, select
+`/opt/rockos-session/public.psbt` inside the browser. Follow the
+[public file-workload procedure and evidence limits](docs/vendor-runtime-smoke.md#ram-staged-public-psbt-workload-p15-psbt-02).
+
 See the [acceptance matrix and evidence limits](docs/vendor-runtime-smoke.md#standalone-policyresource-qualification-preparation--2026-11-01).
 
 

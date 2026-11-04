@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Stage one pinned public PSBT after standalone development preparation."""
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import PurePosixPath
+import stat
+import subprocess
+import sys
+
+FIXTURE_SHA256 = '4dd0ad4f5eb5658fa2e09c5c3307a852a4ad66f132b72e7647c2f86679455440'
+FIXTURE_SIZE = 187
+VISIBLE_PATH = '/opt/rockos-session/public.psbt'
+PAYLOAD = '/run/rockos-chromium-payload'
+HTML_SHA256 = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
+FIXTURE_BASE64 = (
+    'cHNidP8BAFICAAAAAf//////////////////////////////////////////BQAAAAD9////'
+    'AUCcAAAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9ZQ+AwAAAEBHxCkAAAAAAAAFgAU'
+    'Bq/Ua839Iu+UrBIqoR8kEkSjfswiBgLGBH+UQe19bTBFQG6VwHzYXHeOS4zvPKer'
+    'rAm5XHCe5RgSNFZ4VAAAgAAAAIAAAACAAAAAAAcAAAAAAA=='
+)
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeError('precondition failed')
+
+
+def fixture_bytes():
+    data = base64.b64decode(FIXTURE_BASE64, validate=True)
+    require(len(data) == FIXTURE_SIZE and hashlib.sha256(data).hexdigest() == FIXTURE_SHA256)
+    return data
+
+
+def trusted(info, directory=False):
+    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022)
+
+
+@contextmanager
+def trusted_open(path, directory=False):
+    # Walk fixed absolute paths using pinned descriptors: no symlink in any
+    # component, and no unprivileged writer can exchange an ancestor.
+    parts = PurePosixPath(path).parts
+    require(parts[0] == '/' and '..' not in parts)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    descriptor = os.open('/', flags | os.O_DIRECTORY)
+    try:
+        trusted(os.fstat(descriptor), True)
+        for index, name in enumerate(parts[1:], 1):
+            is_directory = index < len(parts) - 1 or directory
+            child = os.open(name, flags | (os.O_DIRECTORY if is_directory else 0),
+                            dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            trusted(os.fstat(descriptor), is_directory)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def mount(path):
+    result = subprocess.run(['/usr/bin/findmnt', '--json', '--target', path,
+                             '--output', 'TARGET,FSTYPE,OPTIONS'], check=True,
+                            capture_output=True, text=True, timeout=10)
+    entries = json.loads(result.stdout)['filesystems']
+    require(len(entries) == 1)
+    return entries[0]
+
+
+def main():
+    require(len(sys.argv) == 1 and os.getuid() == os.geteuid() == 0)
+    data = fixture_bytes()
+    with trusted_open('/etc/rockos/profile') as descriptor:
+        require(os.read(descriptor, 128).strip() == b'standalone-development')
+    root = mount('/')
+    require(root['target'] == '/' and 'ro' in root['options'].split(',')
+            and os.statvfs('/').f_flag & os.ST_RDONLY)
+    require('ro' in mount('/etc/rockos/profile')['options'].split(','))
+    for path in ('/run', PAYLOAD):
+        entry = mount(path)
+        require(entry['target'] == '/run' and entry['fstype'] == 'tmpfs'
+                and 'rw' in entry['options'].split(','))
+    with trusted_open('/run/rockos-kiosk-owned') as descriptor:
+        info = os.fstat(descriptor)
+        require(stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0 and info.st_nlink == 1)
+    with trusted_open(PAYLOAD, directory=True) as directory:
+        require(stat.S_IMODE(os.fstat(directory).st_mode) == 0o755)
+        require(set(os.listdir(directory)) == {'entropylab.html', 'launcher', 'display.env'})
+        with trusted_open(PAYLOAD + '/entropylab.html') as descriptor:
+            info = os.fstat(descriptor)
+            require(stat.S_IMODE(info.st_mode) == 0o444 and info.st_nlink == 1)
+            digest = hashlib.sha256()
+            while chunk := os.read(descriptor, 1024 * 1024):
+                digest.update(chunk)
+            require(digest.hexdigest() == HTML_SHA256)
+        # Existing preparation owns this directory and its cleanup removes it
+        # wholesale, including partial staging if this ExecStartPost fails.
+        descriptor = os.open('public.psbt', os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             os.O_NOFOLLOW | os.O_CLOEXEC, 0o400, dir_fd=directory)
+        try:
+            require(os.write(descriptor, data) == len(data))
+            os.fchown(descriptor, 0, 0)
+            os.fchmod(descriptor, 0o444)
+            info = os.fstat(descriptor)
+            require(stat.S_IMODE(info.st_mode) == 0o444 and info.st_uid == info.st_gid == 0
+                    and info.st_size == FIXTURE_SIZE and info.st_nlink == 1)
+        finally:
+            os.close(descriptor)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        # Never disclose exception strings, environment, application bytes or
+        # subprocess diagnostics to the journal/console status surface.
+        print('RockOS public PSBT staging refused; session refused.', file=sys.stderr, flush=True)
+        sys.exit(1)

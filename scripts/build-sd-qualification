@@ -25,6 +25,7 @@ CPIO_ENTRY = CONVENTIONS['cpio_entry']
 MIB = 1024 * 1024
 BOOT_FILES = ('Image', 'rk3566-odroid-m1s.dtb', 'initrd.img', 'boot.cmd', 'boot.scr')
 PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
+PUBLIC_PSBT_SHA256 = '4dd0ad4f5eb5658fa2e09c5c3307a852a4ad66f132b72e7647c2f86679455440'
 
 
 def require(condition, message):
@@ -129,7 +130,31 @@ def unpack_initrd(data):
     return records
 
 
-def diagnostic_initrd(data, manifest):
+def public_psbt_inputs():
+    helper_path = BASE / 'scripts/rockos-stage-public-psbt'
+    with regular(helper_path) as stream:
+        helper = stream.read()
+    with regular(BASE / 'config/qualification/public-psbt.conf') as stream:
+        dropin = stream.read()
+    # Validate the exact helper bytes we will stage, without executing main or
+    # accepting a caller-supplied fixture/path.
+    namespace = {'__name__': 'rockos_public_psbt_fixture'}
+    exec(compile(helper, str(helper_path), 'exec'), namespace)
+    fixture = namespace['fixture_bytes']()
+    require(len(fixture) == namespace['FIXTURE_SIZE'] == 187 and
+            hashlib.sha256(fixture).hexdigest() == namespace['FIXTURE_SHA256'] == PUBLIC_PSBT_SHA256 and
+            namespace['VISIBLE_PATH'] == '/opt/rockos-session/public.psbt',
+            'Public fixture identity mismatch')
+    require(dropin == b'[Service]\nExecStartPost=/usr/bin/python3 /run/rockos-qualification/stage-psbt.py\n',
+            'Unsupported public fixture preparation drop-in')
+    return helper, dropin, {
+        'enabled': True, 'visible_path': namespace['VISIBLE_PATH'],
+        'fixture_sha256': PUBLIC_PSBT_SHA256, 'fixture_bytes': len(fixture),
+        'helper_sha256': hashlib.sha256(helper).hexdigest(),
+        'dropin_sha256': hashlib.sha256(dropin).hexdigest()}
+
+
+def diagnostic_initrd(data, manifest, public_psbt=None):
     records = unpack_initrd(data)
     members = {name: (body, mode) for name, body, mode, _raw in records}
     require('init' in members and 'root-uuid' in members, 'Missing fixed boot identity')
@@ -148,19 +173,38 @@ def diagnostic_initrd(data, manifest):
 /bin/busybox chmod 0644 /run/systemd/system/rockos-qualification.service || fail qualification-mode
 /bin/busybox ln -s ../rockos-qualification.service /run/systemd/system/rockos-kiosk.target.wants/rockos-qualification.service || fail qualification-enable
 '''
+    if public_psbt is not None:
+        stage += b'''# Fixed public vector only; preparation failure prevents session startup.
+/bin/busybox mkdir -p /run/systemd/system/rockos-kiosk-prepare.service.d || fail public-psbt-directory
+/bin/busybox cp /qualification/stage-psbt.py /run/rockos-qualification/stage-psbt.py || fail public-psbt-helper
+/bin/busybox cp /qualification/public-psbt.conf /run/systemd/system/rockos-kiosk-prepare.service.d/public-psbt.conf || fail public-psbt-dropin
+/bin/busybox chmod 0600 /run/rockos-qualification/stage-psbt.py || fail public-psbt-mode
+/bin/busybox chmod 0644 /run/systemd/system/rockos-kiosk-prepare.service.d/public-psbt.conf || fail public-psbt-mode
+'''
     changed_init = init.replace(anchor, stage + anchor)
     observer = (BASE / 'scripts/rockos-qualify').read_bytes()
     unit = (BASE / 'config/qualification/rockos-qualification.service').read_bytes()
+    if public_psbt is not None:
+        command = b'ExecStart=/usr/bin/python3 /run/rockos-qualification/observe.py --duration 120\n'
+        require(unit.count(command) == 1 and unit.count(b'RuntimeMaxSec=345\n') == 1,
+                'Unsupported observer duration/fail-safe convention')
+        unit = unit.replace(command, command.replace(b'120\n', b'300\n'))
     new_records = []
     for name, _body, mode, raw in records:
         require(not name.startswith('qualification'), 'Input is already diagnostic')
         new_records.append(CPIO_ENTRY(name, changed_init, mode, len(records) + 1)
                            if name == 'init' else raw)
-    for index, (name, body, mode) in enumerate((
-            ('qualification', b'', stat.S_IFDIR | 0o700),
-            ('qualification/observe.py', observer, stat.S_IFREG | 0o600),
-            ('qualification/rockos-qualification.service', unit, stat.S_IFREG | 0o644),
-            ('TRAILER!!!', b'', stat.S_IFREG | 0o644)), len(records) + 2):
+    additions = [
+        ('qualification', b'', stat.S_IFDIR | 0o700),
+        ('qualification/observe.py', observer, stat.S_IFREG | 0o600),
+        ('qualification/rockos-qualification.service', unit, stat.S_IFREG | 0o644)]
+    if public_psbt is not None:
+        helper, dropin, _identity = public_psbt
+        additions.extend([
+            ('qualification/stage-psbt.py', helper, stat.S_IFREG | 0o600),
+            ('qualification/public-psbt.conf', dropin, stat.S_IFREG | 0o644)])
+    additions.append(('TRAILER!!!', b'', stat.S_IFREG | 0o644))
+    for index, (name, body, mode) in enumerate(additions, len(records) + 2):
         new_records.append(CPIO_ENTRY(name, body, mode, index))
     return gzip.compress(b''.join(new_records), mtime=0), {
         'observer_sha256': hashlib.sha256(observer).hexdigest(),
@@ -186,6 +230,7 @@ def assemble(args):
             manifest['partitions'] == expected_partitions and
             manifest['runtime_profile'] == 'standalone-development', 'Unsupported source manifest')
     require(set(manifest['boot_files_sha256']) == set(BOOT_FILES), 'Unsupported boot file manifest')
+    public_psbt = public_psbt_inputs() if args.public_psbt else None
     # Temporary paths are controlled because debugfs has its own command parser.
     # Avoid imposing restrictions on user-supplied image/output names.
     with regular(source_path) as source, tempfile.TemporaryDirectory(prefix='rockos-qual-') as directory:
@@ -228,7 +273,7 @@ def assemble(args):
             dump(boot, '/' + name, work / name)
             require(file_digest(work / name) == manifest['boot_files_sha256'][name], 'Boot file hash mismatch')
         original_initrd = (work / 'initrd.img').read_bytes()
-        derived_initrd, observer_identity = diagnostic_initrd(original_initrd, manifest)
+        derived_initrd, observer_identity = diagnostic_initrd(original_initrd, manifest, public_psbt)
         replacement = work / 'diagnostic-initrd.img'
         replacement.write_bytes(derived_initrd)
         run(['debugfs', '-w', '-R', 'rm /initrd.img', str(boot)])
@@ -265,6 +310,8 @@ def assemble(args):
             report = {
                 'schema_version': 1,
                 'qualification': 'DIAGNOSTIC ONLY; unflashed development image; native acceptance remains open',
+                'mode': 'public-psbt' if args.public_psbt else 'startup-idle',
+                'public_psbt': public_psbt[2] if public_psbt is not None else {'enabled': False},
                 'source_sha256': args.sha256, 'source_manifest_sha256': file_digest(manifest_path),
                 'sha256': derived_hash, 'bytes': manifest['bytes'],
                 'root_uuid': manifest['root_uuid'], 'boot_uuid': manifest['boot_uuid'],
@@ -274,7 +321,8 @@ def assemble(args):
                 'diagnostic_inputs': observer_identity, 'builder_sha256': file_digest(Path(__file__)),
                 'checks': {'source_and_derived_boot_e2fsck_fn': True, 'root_e2fsck_fn': True,
                            'rootfs_and_prefix_byte_identical': True, 'kernel_dtb_boot_scripts_unchanged': True},
-                'observer': {'duration_seconds': 120, 'allowed_duration_seconds': [30, 300],
+                'observer': {'duration_seconds': 300 if args.public_psbt else 120,
+                             'allowed_duration_seconds': [30, 300],
                              'service_runtime_max_seconds': 345, 'sample_interval_milliseconds': 500,
                              'session_memory_limit_bytes': 900 * MIB},
                 'limitations': [
@@ -287,6 +335,12 @@ def assemble(args):
                     'VM evidence is not native hardware, physical power-loss, secure RAM erasure or production offline certification',
                     'No flashing, block devices, eMMC changes, credentials, login service or recovery changes'],
             }
+            if args.public_psbt:
+                report['limitations'].extend([
+                    'Public PSBT mode: native 300-second operator window; VM lifecycle coverage is only 30 seconds',
+                    'Pinned synthetic public transaction only; fake ff txid, claimed 42000 input, 40000 output, 2000 fee, locktime 850000',
+                    'One fixture is created only in RAM and exposed through the existing read-only payload bind; no transfer media or signing acceptance',
+                    'Preparation ExecStartPost stages the fixture before dependent session startup; existing cleanup owns the whole payload directory'])
             report_path = Path(publishing) / 'manifest.json'
             report_path.write_text(json.dumps(report, indent=2) + '\n')
             os.chmod(image, 0o644)
@@ -306,6 +360,8 @@ def main():
     parser.add_argument('--image', required=True, type=Path, help='Regular source image with adjacent .json manifest')
     parser.add_argument('--sha256', required=True, help='Externally pinned source image SHA256')
     parser.add_argument('--output', required=True, type=Path, help='New regular diagnostic image; no overwrite')
+    parser.add_argument('--public-psbt', action='store_true',
+                        help='Stage the fixed public PSBT in RAM and observe for 300 seconds (default: 120-second idle diagnostics)')
     assemble(parser.parse_args())
 
 
