@@ -1044,3 +1044,17 @@ Native trial image: `/dev/shm/rockos-m1s-kernel-trim1-psbt-20261107.img`, SHA-25
 Next is one lean physical trial, not another qualification campaign: freshly identify the designated SD in the reader, guarded flash/full readback, then measure approximate power-on-to-visible-warning time, confirm touch/keyboard and import the same public fixture; one39000/40000 edit/restore pair is sufficient to detect an obvious regression. Let the observer finish and record PASS/FAIL plus any obvious lag and available resource numbers. No need to repeat five pairs or perfect timing measurements. Preserve rollback/eMMC/recovery; native crash/reboot/power-loss and production gates remain deferred. At handoff, read-only `lsblk` showed no removable card; no device writes occurred.
 
 The complete native-trial image is also durable at `artifacts/rockos-m1s-kernel-trim1-psbt-20261107.img.xz`, SHA-256 `5bc36579ee705c1f34cb541c5b3adf112c94a210bdfa92e07d427146fbdaa036`. XZ integrity passed; streaming decompression hashed to the exact trial-image SHA-256 above. It survives workstation reboot; if necessary restore it to RAM (not the nearly full root disk) and copy its retained adjacent image manifest from `artifacts/`. The uncompressed trial image is currently available at its `/dev/shm/` path. No accepted image, card or eMMC was overwritten.
+
+#### First trimmed-kernel native acceptance — 2026-11-07
+
+Operator reported guarded flash/full readback passed for trial image `30f7b83cac0291cdf0b809a15ad9fc4d4c5907f27df926505ae8b67870318dca`, then approximate warning-screen time23seconds, normal public PSBT edit/restore behavior and no new lag. Photo `/home/agent/.herdr-web-ui/paste-20261107-155323-a3a854f6.jpg` shows QUALIFICATION PASS and END,35 checks/zero failures:
+
+- Elapsed303204ms (303.204seconds),474 samples.
+- Sampled maximum session memory601944064 bytes (574.06MiB); limit943718400 bytes (900MiB).
+- Accumulated session CPU65217163 microseconds (65.217163 CPU-seconds).
+- Minimum sampled system available memory1680490496 bytes (1602.64MiB).
+- Kernel memory peak unavailable. Observed browser-process1775ms is not UI-ready latency.
+
+This accepts the bounded native boot/public-workload/confinement-cleanup trial for the first trimmed kernel. Approximate visible warning improved from the earlier~27seconds to~23seconds; this is an operator observation, not a controlled benchmark. Sampled session maximum is4.16MiB above the previous five-pair run (569.89MiB), not a demonstrated RAM reduction. The new one-pair procedure differs from the previous five-pair workload; lower accumulated CPU does not establish an efficiency gain.
+
+Keep the current SD as the working trimmed-kernel development baseline and retain the older rollback images. No repeat run or immediate reflash is needed. Final minimization, native forced-crash/reboot persistence, power-loss and production/offline certification remain open.
