@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -22,7 +23,6 @@ BOOT_OFFSET = 16 * MIB
 BOOT_SIZE = 128 * MIB
 ROOT_OFFSET = BOOT_OFFSET + BOOT_SIZE
 ROOT_SIZE = 2048 * MIB
-KERNEL = '5.10.0-odroid-arm64'
 
 
 def require(value, message):
@@ -49,7 +49,7 @@ def cpio_entry(name, body, mode, inode, rdevminor=0):
     return prefix + b'\0' * (-len(prefix) % 4) + body + b'\0' * (-len(body) % 4)
 
 
-def initramfs(inputs, captured, root_uuid):
+def initramfs(inputs, captured, root_uuid, kernel_release):
     records = []
     def add(name, body=b'', mode=stat.S_IFREG | 0o644, minor=0):
         records.append(cpio_entry(name, body, mode, len(records) + 1, minor))
@@ -61,9 +61,9 @@ def initramfs(inputs, captured, root_uuid):
         add('bin/' + applet, b'busybox', stat.S_IFLNK | 0o777)
     add('init', (BASE / 'config/sd/init').read_bytes(), stat.S_IFREG | 0o755)
     add('root-uuid', (root_uuid + '\n').encode())
-    add('hid-multitouch.ko', (captured / 'lib/modules' / KERNEL /
+    add('hid-multitouch.ko', (captured / 'lib/modules' / kernel_release /
                             'kernel/drivers/hid/hid-multitouch.ko').read_bytes())
-    add('usbhid.ko', (captured / 'lib/modules' / KERNEL /
+    add('usbhid.ko', (captured / 'lib/modules' / kernel_release /
                    'kernel/drivers/hid/usbhid/usbhid.ko').read_bytes())
     add('etc/modprobe.d/rockos-waveshare-touch.conf',
         (BASE / 'config/standalone/etc/modprobe.d/rockos-waveshare-touch.conf').read_bytes())
@@ -119,7 +119,11 @@ def assemble(args):
     require(not os.path.lexists(output), 'Refusing to replace existing output')
     require(not os.path.lexists(str(output) + '.json'), 'Manifest output already exists')
     require(output.parent.is_dir(), 'Output parent directory must already exist')
-    config = json.loads((BASE / 'config/sd-inputs.json').read_text())
+    config = json.loads(args.manifest.read_text())
+    kernel_release = config['kernel_release']
+    require(isinstance(kernel_release, str) and
+            re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', kernel_release),
+            'Invalid kernel release')
     inputs = {}
     for name, entry in config['inputs'].items():
         path = (args.inputs / entry['filename']).absolute()
@@ -138,24 +142,28 @@ def assemble(args):
             path.mkdir(mode=0o755)
         extract(inputs['runtime'], root)
         extract(inputs['kernel_modules'], captured)
+        require({p.name for p in (captured / 'lib/modules').iterdir()} == {kernel_release},
+                'Kernel bundle must contain only the selected module release')
+        require(not (root / 'usr/lib/modules').exists(),
+                'Runtime must not contain a stale kernel module tree')
         shutil.copytree(captured / 'lib/modules', root / 'usr/lib/modules', symlinks=True,
                         dirs_exist_ok=True)
-        for link in (root / 'usr/lib/modules' / KERNEL).iterdir():
+        for link in (root / 'usr/lib/modules' / kernel_release).iterdir():
             if link.name in ('build', 'source') and link.is_symlink():
                 link.unlink()
-        run(['depmod', '-b', str(root), KERNEL])
+        run(['depmod', '-b', str(root), kernel_release])
         (root / 'etc/rockos/boot-root-uuid').write_text(root_uuid + '\n')
         for name in ('proc', 'sys', 'dev', 'run', 'boot'):
             (root / name).mkdir(mode=0o755, exist_ok=True)
-        compressed_kernel = captured / 'boot' / ('vmlinuz-' + KERNEL)
+        compressed_kernel = captured / 'boot' / ('vmlinuz-' + kernel_release)
         with gzip.open(compressed_kernel, 'rb') as source, (boot / 'Image').open('wb') as target:
             shutil.copyfileobj(source, target)
         with (boot / 'Image').open('rb') as kernel:
             kernel.seek(56)
             require(kernel.read(4) == b'ARM\x64', 'Not an ARM64 kernel Image')
-        dtb = captured / 'boot/dtbs' / KERNEL / 'rockchip/rk3566-odroid-m1s.dtb'
+        dtb = captured / 'boot/dtbs' / kernel_release / 'rockchip/rk3566-odroid-m1s.dtb'
         shutil.copyfile(dtb, boot / 'rk3566-odroid-m1s.dtb')
-        (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid))
+        (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid, kernel_release))
         text, script = boot_script(root_uuid)
         (boot / 'boot.cmd').write_text(text)
         (boot / 'boot.scr').write_bytes(script)
@@ -194,7 +202,7 @@ def assemble(args):
             os.fsync(target.fileno())
         report = {'schema_version': 1, 'qualification': 'UNQUALIFIED development SD image; native boot and recovery gates remain open',
                   'bytes': image.stat().st_size, 'sha256': digest(image), 'root_uuid': root_uuid,
-                  'boot_uuid': boot_uuid, 'mbr_disk_id': f'{disk_id:08x}', 'kernel_release': KERNEL,
+                  'boot_uuid': boot_uuid, 'mbr_disk_id': f'{disk_id:08x}', 'kernel_release': kernel_release,
                   'inputs': config, 'runtime_profile': runtime['profile'],
                   'partitions': [{'offset': BOOT_OFFSET, 'bytes': BOOT_SIZE, 'fstype': 'ext2'},
                                  {'offset': ROOT_OFFSET, 'bytes': ROOT_SIZE, 'fstype': 'ext4'}],
@@ -220,6 +228,8 @@ def assemble(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inputs', type=Path, required=True, help='Directory containing exact pinned input files')
+    parser.add_argument('--manifest', type=Path, default=BASE / 'config/sd-inputs.json',
+                        help='Pinned input manifest, including the kernel release')
     parser.add_argument('--output', type=Path, required=True, help='New regular disk-image file')
     assemble(parser.parse_args())
 

@@ -1,0 +1,11 @@
+--- a/drivers/media/platform/rockchip/cif/capture.c
++++ b/drivers/media/platform/rockchip/cif/capture.c
+@@ -4983,3 +4983,3 @@
+ void rkcif_do_stop_stream(struct rkcif_stream *stream,
+-			  unsigned int mode)
++			  enum rkcif_stream_mode mode)
+ {
+@@ -6163,2 +6163,2 @@
+-int rkcif_do_start_stream(struct rkcif_stream *stream, unsigned int mode)
++int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mode)
+ {

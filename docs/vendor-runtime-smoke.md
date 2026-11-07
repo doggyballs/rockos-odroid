@@ -985,3 +985,62 @@ Construction and host smoke evidence:
 - Separate ARM64 **UI import/edit PASS**: `artifacts/qualification-vm-public-psbt-ui-20261104-enter/verdict.json`, with `imported-40000.png` and `edited-39000.png` visually inspected at1024×600. The actual editor file chooser selected `/opt/rockos-session/public.psbt`; import reproduced the fixture hash. Normal UI keyboard events completed five40000→39000→40000 pairs; each rebuilt PSBT matched all expected bytes and displayed the corresponding2000/3000-sat claimed fee. The unverified/incomplete warnings remained. Physical GTK picker navigation, native timing and the five-minute board workload remain unaccepted.
 - This UI-only VM added transient CDP FIFOs and a debugging-pipe launcher flag to its RAM payload solely for DOM inspection, keyboard input, file-chooser selection and screenshots. No app functions were called to bypass parsing; the HTML and source image remained unchanged. These overrides are **absent from the native image and the passing two-boot policy VM**. Initial UI-harness runs failed due to pipe inheritance, incorrect accessible-label selection, ambiguous coordinate/button targeting and incomplete Enter events; those reports are retained as failed harness evidence, not accepted workload runs. Correcting the harness required no native candidate or application change. The throwaway host script and its VM kernel/initramfs copies were removed after the successful smoke.
 - Candidate provenance is also retained on disk at `artifacts/rockos-m1s-qualification-20261104-public-psbt.img.json`; the image itself remains at the RAM path above. No physical SD/eMMC writes, board changes or upstream application edits occurred. Next gate: freshly identify the designated SD, coordinate guarded flash/full readback, then exercise the physical file picker and five-pair workload. Preserve accepted normal/console images, backup and recovery media. Five-minute CPU totals are not directly comparable with the earlier approximately123-second idle/UI totals.
+
+### Native PSBT acceptance and practical minimization priority — 2026-11-07
+
+Operator reported the guarded flash/full readback passed, then confirmed the staged PSBT loaded without problems and all five edit/restore pairs completed with no issues. Photo `/home/agent/.herdr-web-ui/paste-20261107-142904-24438685.jpg` shows QUALIFICATION PASS/END,35 checks/zero failures,303510ms including cleanup,477 samples,597577728 bytes sampled maximum session memory (569.89MiB),943718400-byte limit (900MiB),98621302 CPU microseconds (98.621302 CPU-seconds), and1681096704 bytes minimum sampled system available memory (1603.22MiB). Kernel peak is unavailable;1808ms process observation is not UI startup latency. This accepts the bounded staged-public-file import/edit trial, not signing or external-storage transfer.
+
+Operator explicitly accepts imperfect comparison parameters and requests earlier kernel minimization rather than exhaustive measurement. Preserve this working baseline and move to a separately named conservative kernel experiment. Approximate power-on-to-warning timing, working display/touch/keyboard, the same small public workload and existing automated confinement/cleanup checks suffice for an experimental go/no-go. Native crash/reboot/power-loss and production gates remain open but do not block this reversible experiment. No new board writes or reruns are implied by recording this decision.
+
+#### First conservative kernel experiment (P44-K01)
+
+`config/kernel-trim1.config` disables WLAN/wireless, Bluetooth/rfkill, sound, network filesystems, Btrfs, RAID/device mapper and debug information. Debug-info removal primarily reduces build artifacts; disabling unloaded modules need not improve boot time. It does not remove networking namespaces, BPF, cgroups, seccomp, MMC/ext4, HDMI video, USB HID/touch, UVC, thermal or frequency controls. Kconfig comparison against the earlier normalized vendor configuration retained those families except the expected audio-dependent HDMI I2S and Prodikeys MIDI support. Module-valued symbols decreased from2132 to1977; this is a configuration count, not a size or performance measurement.
+
+Inputs: retained Hardkernel source archive `linux-72b282f7564db3b9436944b307b340fc2333a88e.tar.gz`, SHA-256 `0527757f831e1c8b25946b5e1385f08d89166ba609572fafda83e7765704dc1d`; captured config `f0b3632385e5898a2503fd70cf5fcae243f6480e8d64cee548ddb29156c7835f`; fragment `f81bcb2892ccdfcdfce4338ae56a720342c5f1aec6aa30c58b14f45705d5b824`; resolved config `affe22072431b7477a1ccfc5c1a24d8c4b00ea5ad9db6211510b00a6505e5e8d`. Retained Buildroot GCC15.3.0; `olddefconfig` and `kernelrelease` succeeded, producing `5.10.198-rockos-trim1`. This is a vendor-source candidate, not proof of exact original-kernel reconstruction.
+
+Reproduction from the repository directory (use a new output path, not the accepted image):
+
+```sh
+BASE="$PWD"
+SRC="$BASE/artifacts/kernel-reconstruction/linux-72b282f7564db3b9436944b307b340fc2333a88e"
+OUT=/dev/shm/rockos-kernel-trim1-20261107
+HOST=/home/agent/doggyballs/RockOS-Pi/buildroot-m1s-lite/output/host
+export PATH="$BASE/artifacts/kernel-reconstruction/tools/bin:$PATH"
+export ARCH=arm64 CROSS_COMPILE="$HOST/bin/aarch64-buildroot-linux-gnu-"
+export PKG_CONFIG_LIBDIR="$HOST/lib/pkgconfig"
+mkdir "$OUT"
+# Apply once to a fresh extraction of the pinned archive:
+patch -d "$SRC" -p1 < "$BASE/config/kernel-trim1-source.patch"
+bash "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" \
+  "$BASE/artifacts/kernel-reconstruction/boot/config-5.10.0-odroid-arm64" \
+  "$BASE/config/kernel-trim1.config"
+make -C "$SRC" O="$OUT" olddefconfig
+make -C "$SRC" O="$OUT" HOSTLDFLAGS="-Wl,-rpath,$HOST/lib64" -j2 Image modules
+```
+
+The first compile stopped at missing host OpenSSL headers in `scripts/extract-cert.c`. The retained Buildroot host already supplies those headers/libraries: its pkg-config metadata and runtime library path resolve this prerequisite without changing the kernel's trust/signature configuration or installing host packages.
+
+GCC15 then exposed a real vendor-source declaration/definition mismatch in `rkcif_do_start_stream` and `rkcif_do_stop_stream`: the header declares `enum rkcif_stream_mode`, while definitions used `unsigned int`. `config/kernel-trim1-source.patch` makes the two definitions match their existing public declarations. No warning suppression or camera-driver removal is used to bypass this error; callers retain the same API.
+
+`scripts/build-sd-image` now reads the kernel release from the pinned input manifest, rather than hardcoding it. The default manifest still selects the accepted vendor kernel. `--manifest` permits a separate experimental manifest with a hash-pinned coherent kernel/module bundle; the builder rejects another module-release directory or modules already embedded in the runtime archive. The initramfs uses the selected kernel's rebuilt HID modules. Keep the firmware/runtime pins and captured board DTB unchanged for this experiment; never pair a new Image with old modules. Native boot/performance remains unaccepted until a complete candidate is flashed and observed.
+
+Baseline builder smoke with the original pinned inputs passed: both filesystems passed `e2fsck -fn`; output size2298478592 bytes, SHA-256 `c7b11ccbda6596b6f4d072d8e04494c217daa8b7f787d8523c1769ea51157816`, release `5.10.0-odroid-arm64`. The newly generated smoke image/manifest were removed afterward; accepted images were untouched. This proves the original assembly path still runs, not candidate-kernel boot. The vendor config lacks PL011 and virtio transports required by the existing QEMU-virt fixture; do not claim a Debian-kernel VM pass verifies this native kernel.
+
+Compile and bundle completed with GCC15.3 and warnings-as-errors retained. Patch reproduction against the pinned archive passed. Installed2098 rebuilt modules; every module's vermagic identifies `5.10.198-rockos-trim1`. Bundle `artifacts/kernel-trim1-inputs-20261107/kernel-trim1-bundle.tgz` SHA-256 `07ff8807f1b71dcd031850a259b6368fd1e3d75b5f9ec8429df658830609f510`; companion `sd-inputs.json` and `build-evidence.json` retain pins/evidence. Compiled output was archived in `artifacts/kernel-trim1-build-20261107.tar.gz`, gzip integrity passed, and only the newly created RAM build/staging directories were removed to make image-assembly room.
+
+Measured artifact sizes: captured Image23386120 bytes versus candidate20332552; captured2256 modules/79254744 bytes versus candidate2098 modules/56830768 bytes. Source reconstruction/compiler differences confound attribution; these are not RAM or boot-time measurements. Candidate Image SHA-256 `c54a5f0aa00fe34fa437f477aa5d167294311364154eebae30e9aba9419333bd`; exact captured DTB retained, SHA-256 `869094bdb00ffb13278d2788a9c0e4c2d8493be575eaf10c9c48e393a64451e4`.
+
+Actual alternative-manifest assembly passed both filesystem checks, producing `/dev/shm/rockos-m1s-kernel-trim1-20261107.img` (2298478592 bytes), SHA-256 `e0007962c623e14b9471aa2d2a9861c7aa1a54b92e7c800bcaec41a51907a867`. A separate real-command smoke supplied a mismatched module-release manifest: builder refused it without publishing an image or sidecar. Existing runtime/firmware input pins were unchanged. No native boot or performance result is claimed.
+
+```sh
+fakeroot scripts/build-sd-image \
+  --manifest artifacts/kernel-trim1-inputs-20261107/sd-inputs.json \
+  --inputs artifacts/kernel-trim1-inputs-20261107 \
+  --output /dev/shm/rockos-m1s-kernel-trim1-20261107.img
+```
+
+Native trial image: `/dev/shm/rockos-m1s-kernel-trim1-psbt-20261107.img`, SHA-256 `30f7b83cac0291cdf0b809a15ad9fc4d4c5907f27df926505ae8b67870318dca`. Existing `--public-psbt` builder passed source/derived boot and root filesystem checks; root/prefix/kernel/DTB/boot scripts stayed byte-identical to the new normal candidate. Only diagnostic initrd/allocation metadata changed. Same187-byte fixture,300-second observation and345-second fail-safe as the accepted prior trial. Both image sidecars are retained under `artifacts/`.
+
+Next is one lean physical trial, not another qualification campaign: freshly identify the designated SD in the reader, guarded flash/full readback, then measure approximate power-on-to-visible-warning time, confirm touch/keyboard and import the same public fixture; one39000/40000 edit/restore pair is sufficient to detect an obvious regression. Let the observer finish and record PASS/FAIL plus any obvious lag and available resource numbers. No need to repeat five pairs or perfect timing measurements. Preserve rollback/eMMC/recovery; native crash/reboot/power-loss and production gates remain deferred. At handoff, read-only `lsblk` showed no removable card; no device writes occurred.
+
+The complete native-trial image is also durable at `artifacts/rockos-m1s-kernel-trim1-psbt-20261107.img.xz`, SHA-256 `5bc36579ee705c1f34cb541c5b3adf112c94a210bdfa92e07d427146fbdaa036`. XZ integrity passed; streaming decompression hashed to the exact trial-image SHA-256 above. It survives workstation reboot; if necessary restore it to RAM (not the nearly full root disk) and copy its retained adjacent image manifest from `artifacts/`. The uncompressed trial image is currently available at its `/dev/shm/` path. No accepted image, card or eMMC was overwritten.

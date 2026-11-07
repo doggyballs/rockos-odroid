@@ -114,6 +114,14 @@ Captured inputs are local qualification material, not a published firmware
 release or a full recovery backup. Existing output is refused. Each build gets
 fresh filesystem UUIDs and a new MBR disk ID; byte reproducibility is not claimed.
 
+For a separate kernel experiment, `--manifest PATH` selects an alternative
+input manifest with an explicit `kernel_release` and hash-pinned kernel/module
+bundle. The bundle must contain that release only, including matching HID
+modules; the userspace tar must not embed another module tree. Keep the default
+manifest and accepted image as rollback. The conservative first-pass fragment
+and build recipe are recorded under
+[P44-K01](docs/vendor-runtime-smoke.md#first-conservative-kernel-experiment-p44-k01).
+
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
 the old MBR, boot filesystem and eMMC root UUID are not copied. The initramfs

@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "kernel_release": "5.10.0-odroid-arm64",
   "qualification": "Local development only; captured working eMMC firmware is not yet SD-boot-qualified or approved for redistribution",
   "inputs": {
     "runtime": {
