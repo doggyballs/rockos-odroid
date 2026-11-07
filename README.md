@@ -121,6 +121,9 @@ modules; the userspace tar must not embed another module tree. Keep the default
 manifest and accepted image as rollback. The conservative first-pass fragment
 and build recipe are recorded under
 [P44-K01](docs/vendor-runtime-smoke.md#first-conservative-kernel-experiment-p44-k01).
+The [second-pass driver reduction](docs/vendor-runtime-smoke.md#second-targeted-kernel-reduction-p44-k02--2026-11-07)
+layers `config/kernel-trim2.config` after the first fragment and uses its own
+release/module bundle; the accepted first-pass image remains rollback.
 
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;

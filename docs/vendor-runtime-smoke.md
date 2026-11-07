@@ -1058,3 +1058,42 @@ Operator reported guarded flash/full readback passed for trial image `30f7b83cac
 This accepts the bounded native boot/public-workload/confinement-cleanup trial for the first trimmed kernel. Approximate visible warning improved from the earlier~27seconds to~23seconds; this is an operator observation, not a controlled benchmark. Sampled session maximum is4.16MiB above the previous five-pair run (569.89MiB), not a demonstrated RAM reduction. The new one-pair procedure differs from the previous five-pair workload; lower accumulated CPU does not establish an efficiency gain.
 
 Keep the current SD as the working trimmed-kernel development baseline and retain the older rollback images. No repeat run or immediate reflash is needed. Final minimization, native forced-crash/reboot persistence, power-loss and production/offline certification remain open.
+
+#### Second targeted kernel reduction (P44-K02) — 2026-11-07
+
+`config/kernel-trim2.config` is layered after the captured configuration and `config/kernel-trim1.config`. It removes broadcast TV/DVB/radio/SDR, infrared remote controls, virtual media devices, non-UVC USB capture families, CAN, auxiliary character LCDs, external Ethernet switch drivers and selected server NIC families. The application/runtime, firmware, captured board DTB and the existing two-signature source compatibility patch are unchanged.
+
+Dependency review deliberately retained SCSI core (USB storage needs it), IIO/ADCs, Rockchip CSI/ISP/RGA, HDMI/CEC, USB host/input/UVC, PCI/NVMe, USB Ethernet, the onboard STMMAC/DWMAC/Realtek PHY stack, and namespace/seccomp/BPF/cgroup support. No new camera or storage access is added.
+
+Actual `olddefconfig` resolution exposed reverse selects from six vendor-specific iSCSI/FCoE/RDMA offload drivers: they would re-enable the requested Broadcom/Chelsio/Emulex NIC families. The fragment disables those offload drivers too, rather than claiming an ineffective parent-only trim. Generic SCSI/RDMA infrastructure remains. Removed derived helpers are NXP switch `PCS_LYNX`, the server-NIC `MDIO` helper (not the retained `MDIO_BUS`/PHYLIB/PHYLINK board bus), DVB media-controller support and the infrared-only BPF hook; the board's `PCS_XPCS` and general BPF support remain unchanged.
+
+Resolved configuration checks passed: every requested fragment setting held, UVC/USB-storage remain modules, DRM_ROCKCHIP/HID-multitouch/onboard Ethernet/storage and confinement selections retain their prior values outside the documented removals. Module-valued config symbols decreased1977→1716; this is not yet a module-file count or performance result. Full config delta and hashes: `artifacts/kernel-trim2-config-evidence.json`.
+
+Reproduction uses the first-pass build recipe and the same source/toolchain, with both fragments supplied to `merge_config.sh` in order:
+
+```sh
+bash "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" \
+  "$BASE/artifacts/kernel-reconstruction/boot/config-5.10.0-odroid-arm64" \
+  "$BASE/config/kernel-trim1.config" "$BASE/config/kernel-trim2.config"
+make -C "$SRC" O="$OUT" olddefconfig
+make -C "$SRC" O="$OUT" HOSTLDFLAGS="-Wl,-rpath,$HOST/lib64" -j2 Image modules
+```
+
+For this build, the preserved first-pass build archive was restored to its original `/dev/shm/rockos-kernel-trim1-20261107` workspace for incremental reuse; the new release is separately named `5.10.198-rockos-trim2`. Both first-pass normal and diagnostic images are preserved as XZ archives under `artifacts/`, with their manifests. Their uncompressed RAM copies were removed to make build room; the accepted SD was not touched. This supersedes the earlier statement that the trim1 images remain available uncompressed in RAM.
+
+Second-pass Image/modules compiled successfully with GCC15.3 and warnings-as-errors retained. The installed bundle contains1709 modules/47338592 bytes, versus trim1's2098/56830768:389 fewer modules and9492176 fewer module bytes. The kernel Image is20195336 bytes versus20332552 (137216 fewer bytes). This primarily reduces driver payload; no native speedup is inferred.
+
+Every installed module's vermagic matches `5.10.198-rockos-trim2`; `depmod -e -F System.map` succeeded with empty stderr. Packaging checked the ARM64 Image header, exact captured DTB hash and unchanged runtime/BusyBox/firmware input hashes. Bundle `artifacts/kernel-trim2-inputs-20261107/kernel-trim2-bundle.tgz`: SHA-256 `6106b6c10d78edad9d59bb06f68286327035cef0f1cf540e567bab54cc5ca682`; Image `974382af1e3bb861d9587373344069186699da27d3ddb3245fcd07d26bc3be08`; resolved config `77fc3b5973e73067f0b9a7504e0466688456eeb665d1fe02c1f2b7d9ab2e5d97`. The companion `sd-inputs.json` and `build-evidence.json` retain the selected release and identities. Physical boot, performance and camera operation remain untested for this candidate.
+
+Normal SD assembly passed both filesystem checks: `/dev/shm/rockos-m1s-kernel-trim2-20261107.img`,2298478592 bytes, SHA-256 `b58ea245a94de96d3a60a68af7f0cf20c049b16e6af07ecba4299d21c524bdae`. The existing public-PSBT diagnostic builder then produced `/dev/shm/rockos-m1s-kernel-trim2-psbt-20261107.img`, SHA-256 `62b13e7a73e6f24b85126d32e3ec95d1190eda2b72c52bd56620e7bb49ae343c`. Source/derived boot and root filesystem checks passed; root, prefix, kernel, exact captured DTB and boot scripts remain unchanged from the new normal candidate. Same300-second window/345-second fail-safe and public fixture; no UI/runtime policy changes. Both generated image manifests are retained under `artifacts/`.
+
+The second build workspace was archived as `artifacts/kernel-trim2-build-20261107.tar.gz` and passed gzip integrity checking before its RAM copy was removed. Newly created module staging and the throwaway packaging helper were removed after successful packaging; no source or accepted-image archive was deleted.
+
+Next hardware step is a freshly identified SD and guarded flash/full readback of the trim2 public-PSBT image. Reuse the lean trim1 procedure: approximate warning time, touch/keyboard, one public PSBT39000/40000 edit/restore pair, and final diagnostic summary. No repeat five-pair workload or controlled benchmarking requested. Until that trial passes, trim1 remains the accepted native baseline; camera operation, forced-crash/reboot persistence, power-loss and production certification remain separate gates. No SD/eMMC writes occurred in this preparation.
+
+Both trim2 variants are durable under `artifacts/`, with XZ integrity and decompressed-image SHA-256 round trips passed:
+
+- `rockos-m1s-kernel-trim2-20261107.img.xz`: compressed SHA-256 `5f026b1cb0a7c4a66b32c0da12da2ea52715fc5693f0499cafc6f3bb86b92de0`; decompresses to the normal-image hash above.
+- `rockos-m1s-kernel-trim2-psbt-20261107.img.xz`: compressed SHA-256 `e23a15cf33ecde2c1dabe02269b866e57ea6d0bd418ffb7b63fcee9a1a6119ca`; decompresses to the trial-image hash above.
+
+Both uncompressed trim2 images currently remain in `/dev/shm/`; after workstation reboot, restore to RAM rather than the nearly full root disk and restore the corresponding retained manifest. Disk-image length remains2298478592 bytes because partition sizes are unchanged; the measured reduction is kernel/module payload, not a smaller partition layout.
