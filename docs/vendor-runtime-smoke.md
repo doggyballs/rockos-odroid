@@ -1298,3 +1298,27 @@ The superseded, never-natively-accepted lettering-only compressed image was
 retired to make archive space; its metadata and visual evidence remain.
 Accepted prototype-splash and trim3 compressed rollback images remain untouched.
 Disposable diagnostic scripts and payload staging copies were removed.
+
+Native follow-through: operator reported flash/full-readback PASS and boot,
+then independently confirmed the console host fingerprint. Strict host-key
+checking and the dedicated development key established native management access.
+Initial status reported all three kiosk units active, management namespace
+isolated and root links down. No passwords or unverified host keys were used.
+
+With the operator explicitly ready and idle, remote `qualify` completed with
+all 35 checks PASS. Requested observation was30 seconds; total observer elapsed
+was48469ms including setup/cleanup, with47 samples. Actual HTML SHA-256 matched
+`bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`.
+Sampled session-memory maximum was563281920 bytes; minimum sampled system
+available memory was1703403520 bytes. Browser confinement/network denial,
+original PID1 namespaces, root write denial, volatile storage, public canaries
+and normal session/process/path cleanup passed. Kernel memory-peak and memory
+pressure metrics were unavailable; native initramfs timing markers were absent.
+These unavailable measurements are not claimed as measured results.
+
+The qualification stopped the kiosk as designed. An explicit remote `restart`
+succeeded in5.10s wall time, reporting preparation, seat and session active,
+management namespace isolated and root links down. This is service-state
+evidence, not independently observed HDMI readiness. Native forced-crash,
+reboot/power-loss persistence, secure RAM erasure and whole-device offline
+qualification remain open; this run used connected-development management.
