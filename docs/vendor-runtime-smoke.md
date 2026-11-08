@@ -1097,3 +1097,9 @@ Both trim2 variants are durable under `artifacts/`, with XZ integrity and decomp
 - `rockos-m1s-kernel-trim2-psbt-20261107.img.xz`: compressed SHA-256 `e23a15cf33ecde2c1dabe02269b866e57ea6d0bd418ffb7b63fcee9a1a6119ca`; decompresses to the trial-image hash above.
 
 Both uncompressed trim2 images currently remain in `/dev/shm/`; after workstation reboot, restore to RAM rather than the nearly full root disk and restore the corresponding retained manifest. Disk-image length remains2298478592 bytes because partition sizes are unchanged; the measured reduction is kernel/module payload, not a smaller partition layout.
+
+#### Second trimmed-kernel native diagnostic — 2026-11-08
+
+Operator reported guarded flash/full readback passed for the trim2 trial, then supplied `/home/agent/.herdr-web-ui/paste-20261108-005737-ebda986f.jpg`. Photo shows QUALIFICATION PASS and END,35 checks/zero failures,303470ms elapsed,475 samples,592244736-byte sampled maximum session memory (564.81MiB),943718400-byte limit (900MiB),55461569 CPU microseconds (55.461569 CPU-seconds), and1692454912-byte minimum sampled available memory (1614.05MiB). Kernel peak unavailable;1784ms browser-process presence is not UI-ready latency.
+
+Operator says warning time was about the same as trim1 (~23seconds); no startup improvement is observed. Sampled session maximum is9.25MiB lower than the prior trim1 trial, but one run does not isolate the effect of kernel trimming. Lower CPU total likewise does not prove improved efficiency, particularly while completion of the requested PSBT pair and input/lag observations remain unconfirmed. This records the native diagnostic pass, not yet full workload acceptance. Ask for the missing observations only; no rerun or reflash is needed to reconfirm the photographed PASS. Keep trim1 rollback and the current SD; production/crash/persistence/power-loss gates remain open.
