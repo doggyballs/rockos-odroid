@@ -1,0 +1,20 @@
+[Unit]
+Description=RockOS connected-development Ethernet management (NOT device-offline certified)
+After=local-fs.target systemd-udev-trigger.service systemd-sysctl.service
+Before=rockos-kiosk-prepare.service
+ConditionPathExists=/run/rockos-management/runtime.json
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -I /run/rockos-management/controller.py serve
+TimeoutStartSec=45
+TimeoutStopSec=10
+Restart=no
+KillMode=mixed
+UMask=0077
+LimitCORE=0
+TasksMax=48
+MemoryMax=192M
+StandardOutput=journal+console
+StandardError=journal+console

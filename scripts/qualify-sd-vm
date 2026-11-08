@@ -402,7 +402,8 @@ def module_inputs(root):
     return [(root / name, lzma.decompress((root / name).read_bytes())) for name in ordered]
 
 
-def archive(builder, modules, busybox, observer, root_uuid, phase, public_psbt=None):
+def archive(builder, modules, busybox, observer, root_uuid, phase, public_psbt=None,
+            *, guest=GUEST, extra_seed=None):
     entries = {}
 
     def add(name, body=b'', mode=stat.S_IFREG | 0o644):
@@ -423,7 +424,7 @@ def archive(builder, modules, busybox, observer, root_uuid, phase, public_psbt=N
         commands.append('insmod /' + name + ' || fail module-' + str(index))
     add('seed/run/rockos-qualification', mode=stat.S_IFDIR | 0o700)
     add('seed/run/rockos-qualification/observe.py', observer.read_bytes())
-    add('seed/run/rockos-qualification/vm.py', GUEST.encode())
+    add('seed/run/rockos-qualification/vm.py', guest.encode())
     add('seed/run/rockos-qualification/prepare.py', PREPARE.encode())
     add('seed/run/rockos-qualification/phase', (phase + '\n').encode())
     unit_root = 'seed/run/systemd/system/'
@@ -445,6 +446,11 @@ ExecStart=
 ExecStart=/usr/bin/cage -- /usr/bin/python3 /opt/rockos-session/launcher _browser
 Environment=WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1
 ''')
+    for name, (body, mode) in (extra_seed or {}).items():
+        require(name.startswith('seed/run/') and '..' not in Path(name).parts,
+                'VM additions must remain in the RAM seed')
+        require(name not in entries, 'VM addition collides with an existing entry')
+        add(name, body, mode)
     init = '''#!/bin/busybox sh
 export PATH=/bin
 fail() { echo "VM INIT FAIL $1"; while :; do sleep 60; done; }

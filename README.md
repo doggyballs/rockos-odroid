@@ -175,6 +175,64 @@ The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
 Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
 qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
 
+### Ethernet-assisted development image
+
+`scripts/prepare-management-payload` stages ARM64 Dropbear and BusyBox from the
+same authenticated Debian snapshot as the runtime. It accepts an explicit
+Ed25519 **public** key, records package hashes/source metadata/licenses and
+checks ELF dependency closure; it does not install host packages.
+`scripts/build-sd-management` derives a separate development image by replacing
+only the boot initramfs and its ext2 allocation metadata. It verifies that the
+root filesystem, firmware prefix, kernel, DTB and boot scripts remain unchanged.
+The source image's versioned splash remains included.
+
+The RAM-only controller moves the sole, initially-down `eth0` into a private
+network namespace. DHCP and key-only SSH run there, with private account-file
+overlays and a private executable tmpfs; PID1's accounts, root read-only policy
+and `/run` noexec policy are unchanged. DHCP DNS and default-route options are
+ignored: use a client on the same IPv4 subnet. EntropyLab retains its existing
+sandbox and network prohibition. This is **connected development with public
+vectors only**, never whole-device offline certification or a production image.
+
+Only exact SSH commands `status`, `qualify`, `restart`, `stop` and `crash` are
+accepted. There is no shell, PTY, file-transfer, port-forwarding or reboot API.
+Commands enter PID1's original mount/network namespaces before invoking the
+unchanged observer or kiosk service operations. Concurrent commands are refused,
+not queued; do not overlap them. `qualify` observes for 30 seconds and **stops
+the kiosk**. `restart` explicitly starts a new session; `crash` kills the kiosk
+session to exercise cleanup, not the board or management service.
+
+The server generates its host key only in guest RAM. On **every boot or service
+restart**, obtain the `ROCKOS MANAGEMENT ADDRESS` and `FINGERPRINT SHA256:...`
+records through the trusted local console/serial path. Verify any network-scanned
+public key against that fingerprint before adding it to a dedicated known-hosts
+file. A DHCP lease or `ssh-keyscan` result alone is not authentication. Never
+disable host-key checking or accept an unverified replacement key. If the local
+record is unavailable, remote access remains unverified.
+
+Build flow (unprivileged; no media writes):
+
+```sh
+scripts/prepare-management-payload \
+  --authorized-key "$HOME/.ssh/rockos-odroid-dev.pub" \
+  --output /dev/shm/management-payload
+TMPDIR=/dev/shm scripts/build-sd-management \
+  --image /path/to/verified-development.img --sha256 "$SOURCE_SHA256" \
+  --management-dir /dev/shm/management-payload \
+  --output /dev/shm/management.img
+scripts/qualify-management-vm \
+  --image /dev/shm/management.img --sha256 "$MANAGEMENT_SHA256" \
+  --output-dir artifacts/management-vm
+```
+
+The VM runner uses real SSH, pins the host key from its trusted serial pipe,
+checks authentication/command denials and kiosk lifecycle operations, and invokes
+the unchanged confinement observer. It uses a Debian VM kernel and headless
+display overrides; it cannot accept native HDMI/touch, power loss, secure RAM
+erasure or production offline behavior. Keep the accepted normal SD image as
+rollback and leave eMMC untouched. See the
+[management evidence](docs/vendor-runtime-smoke.md#ethernet-development-management-p04-auto--2026-11-08).
+
 ### Guarded removable-SD flashing
 
 The following identity was observed for the operator-authorized spare card;

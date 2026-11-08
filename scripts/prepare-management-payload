@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Stage development-only ARM64 management; never boot, install or write media."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+
+BASE = Path(__file__).resolve().parent.parent
+
+
+def run(argv):
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True).stdout
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--authorized-key', type=Path, required=True)
+    parser.add_argument('--keyring', type=Path, default=Path('/usr/share/keyrings/debian-archive-keyring.gpg'))
+    parser.add_argument('--work-dir', type=Path, default=Path('/dev/shm'))
+    args = parser.parse_args()
+    if args.output.exists() or args.output.is_symlink():
+        raise ValueError('Output must not already exist')
+    if args.authorized_key.suffix != '.pub' or not stat.S_ISREG(args.authorized_key.lstat().st_mode):
+        raise ValueError('An explicit regular .pub file is required; private keys are never inputs')
+    public = args.authorized_key.read_text().strip().split()
+    if len(public) not in (2, 3) or public[0] != 'ssh-ed25519':
+        raise ValueError('Exactly one plain Ed25519 public key required')
+    blob = base64.b64decode(public[1], validate=True)
+    if len(blob) != 51 or blob[:19] != b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20':
+        raise ValueError('Invalid Ed25519 public key')
+    pin = json.loads((BASE / 'config/debian-runtime.json').read_text())
+    if digest(args.keyring) != pin['archive_keyring_sha256']:
+        raise ValueError('Debian archive trust root differs from retained runtime pin')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='rockos-management-', dir=args.work_dir) as temporary:
+        work = Path(temporary)
+        # apt's state, configuration and downloads are all private; no host package
+        # database, sources, hooks or installation operations are used.
+        for name in ('lists/partial', 'archives/partial', 'etc/apt.conf.d', 'etc/sources.list.d', 'root'):
+            (work / name).mkdir(parents=True)
+        shutil.copyfile(args.keyring, work / 'archive-keyring.gpg')
+        (work / 'status').write_text('')
+        sources = '\n'.join('deb [arch=arm64 signed-by=' + str(work / 'archive-keyring.gpg') +
+                            ' check-valid-until=no] https://snapshot.debian.org/archive/' +
+                            repo['archive'] + '/' + pin['snapshot'] + '/ ' + repo['suite'] + ' main'
+                            for repo in pin['repositories']) + '\n'
+        (work / 'sources.list').write_text(sources)
+        config = '\n'.join([
+            'Dir::Etc::main "/dev/null";', 'Dir::Etc::parts "' + str(work / 'etc/apt.conf.d') + '";',
+            'Dir::Etc::sourcelist "' + str(work / 'sources.list') + '";',
+            'Dir::Etc::sourceparts "' + str(work / 'etc/sources.list.d') + '";',
+            'Dir::State::status "' + str(work / 'status') + '";',
+            'Dir::State::lists "' + str(work / 'lists') + '";',
+            'Dir::Cache::archives "' + str(work / 'archives') + '";',
+            'Dir::Cache::pkgcache "";', 'Dir::Cache::srcpkgcache "";',
+            'APT::Architecture "arm64";', 'APT::Architectures { "arm64"; };',
+            'APT::Install-Recommends "false";', 'APT::Install-Suggests "false";',
+            'Acquire::Languages "none";', 'Acquire::Retries "2";',
+            'Acquire::http::Timeout "30";', 'Acquire::https::Timeout "30";',
+            'Acquire::AllowInsecureRepositories "false";', 'APT::Get::AllowUnauthenticated "false";',
+            'APT::Sandbox::User "' + pwd.getpwuid(os.getuid()).pw_name + '";',
+        ]) + '\n'
+        (work / 'apt.conf').write_text(config)
+        env = dict(os.environ, APT_CONFIG=str(work / 'apt.conf'))
+        def apt(command):
+            return subprocess.run(command, check=True, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True).stdout
+        apt(['apt-get', 'update', '--error-on=any'])
+        apt(['apt-get', '--download-only', '--yes', '--no-install-recommends',
+             'install', 'dropbear-bin', 'busybox-static'])
+        packages = []
+        for package in sorted((work / 'archives').glob('*.deb')):
+            fields = run(['dpkg-deb', '-f', str(package), 'Package', 'Version', 'Architecture', 'Source'])
+            metadata = dict(line.split(': ', 1) for line in fields.splitlines() if ': ' in line)
+            name, version = metadata['Package'], metadata['Version']
+            if metadata['Architecture'] not in ('arm64', 'all'):
+                raise ValueError('Unexpected package architecture')
+            records = apt(['apt-cache', 'show', name + '=' + version])
+            sha = digest(package)
+            matching = [record for record in records.split('\n\n') if 'SHA256: ' + sha in record.splitlines()]
+            if not matching:
+                raise ValueError('Archive-authenticated package checksum mismatch')
+            record = dict(line.split(': ', 1) for line in matching[0].splitlines()
+                          if ': ' in line and not line.startswith(' '))
+            packages.append({'package': name, 'version': version, 'architecture': metadata['Architecture'],
+                             'source': metadata.get('Source', name), 'sha256': sha,
+                             'archive_path': record['Filename'], 'authenticated_metadata': matching[0]})
+            run(['dpkg-deb', '--extract', str(package), str(work / 'root')])
+        output = work / 'payload'
+        output.mkdir()
+        def put(name, body, mode=0o600):
+            target = output / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+            target.chmod(mode)
+        root = work / 'root'
+        # Resolve the actual ELF dependency closure, without executing foreign
+        # code or guessing that the image's C library matches the SSH package.
+        available = {p.name: p for p in root.rglob('*') if p.is_file() and '.so' in p.name}
+        selected = {}
+        pending = []
+        for name in ('dropbear', 'dropbearkey', 'busybox'):
+            matches = [p for p in root.rglob(name) if p.is_file() and
+                       p.stat().st_mode & 0o111 and p.read_bytes()[:4] == b'\x7fELF']
+            if len(matches) != 1:
+                raise ValueError('Ambiguous packaged executable: ' + name)
+            pending.append((matches[0], 'bin/' + name))
+        while pending:
+            source, destination = pending.pop()
+            if destination in selected:
+                continue
+            if source.is_symlink():
+                target = os.readlink(source)
+                source = root / target.lstrip('/') if target.startswith('/') else source.parent / target
+            body = source.read_bytes()
+            if body[:4] != b'\x7fELF' or body[18:20] != b'\xb7\x00':
+                raise ValueError('Non-ARM64 ELF dependency')
+            selected[destination] = source
+            put(destination, body, 0o700)
+            headers = run(['readelf', '-l', '-d', str(source)])
+            needed = re.findall(r'\(NEEDED\).*\[([^\]]+)\]', headers)
+            interpreter = re.search(r'Requesting program interpreter: ([^\]]+)', headers)
+            if interpreter:
+                needed.append(Path(interpreter[1]).name)
+            for library in needed:
+                if library not in available:
+                    raise ValueError('Unresolved ELF dependency: ' + library)
+                pending.append((available[library], 'libraries/' + library))
+        put('controller.py', (BASE / 'scripts/rockos-management').read_bytes())
+        put('observer.py', (BASE / 'scripts/rockos-qualify').read_bytes())
+        put('authorized_keys', (' '.join(public[:2]) + '\n').encode())
+        for source in sorted((BASE / 'config/management').rglob('*')):
+            if source.is_file():
+                put(source.relative_to(BASE / 'config/management').as_posix(), source.read_bytes())
+        for release in sorted((work / 'lists').glob('*InRelease')):
+            put('provenance/' + release.name, release.read_bytes())
+        put('provenance/archive-keyring.gpg', args.keyring.read_bytes())
+        provenance = {'snapshot': pin['snapshot'], 'repositories': pin['repositories'],
+                      'archive_keyring_sha256': pin['archive_keyring_sha256'],
+                      'authentication': 'APT signed InRelease -> Packages SHA256 -> package SHA256; exact package records retained',
+                      'packages': packages,
+                      'tools': {name: run(argv).splitlines()[0] for name, argv in
+                                [('apt', ['apt-get', '--version']), ('dpkg-deb', ['dpkg-deb', '--version']),
+                                 ('readelf', ['readelf', '--version'])]},
+                      'elf_files': {name: str(source.relative_to(root)) for name, source in selected.items()}}
+        put('provenance/packages.json', (json.dumps(provenance, indent=2) + '\n').encode())
+        # Carry the selected Debian packages' copyright/license notices.
+        for package in packages:
+            copyright_file = root / 'usr/share/doc' / package['package'] / 'copyright'
+            if copyright_file.is_file():
+                put('provenance/licenses/' + package['package'], copyright_file.read_bytes())
+        manifest = {'schema_version': 1, 'files': [
+            {'path': p.relative_to(output).as_posix(), 'sha256': digest(p), 'mode': stat.S_IMODE(p.stat().st_mode)}
+            for p in sorted(output.rglob('*')) if p.is_file()],
+            'provenance': provenance,
+            'limitations': ['Connected development only, public vectors only; not whole-device offline certification',
+                            'Archive authentication is not independent signer identity authentication',
+                            'Ephemeral server key requires operator verification on every boot',
+                            'qualify stops the kiosk; no hardware/HDMI/secure-RAM-erasure acceptance']}
+        put('manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
+        # Publication happens only after complete acquisition and closure checking.
+        shutil.copytree(output, args.output)
+        print(json.dumps({'output': str(args.output), 'manifest_sha256': digest(args.output / 'manifest.json'),
+                          'files': len(manifest['files']), 'mode': 'connected-development'}))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        # No SSH key material or subprocess environment in failures.
+        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+        raise SystemExit('prepare-management-payload: ' + type(error).__name__ + ': ' + detail)

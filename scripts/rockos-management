@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""RAM-only Ethernet development controller. Not device-offline certification."""
+import base64
+import ctypes
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = Path('/run/rockos-management')
+EXEC = ROOT / 'exec'
+PREPARE = 'rockos-kiosk-prepare.service'
+SESSION = 'rockos-kiosk-session.service'
+SEAT = 'rockos-kiosk-seat.service'
+PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
+ACTIONS = ('status', 'qualify', 'restart', 'stop', 'crash')
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def require(value):
+    if not value:
+        raise RuntimeError('management precondition failed')
+
+
+def call(argv, timeout=10):
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, timeout=timeout, env=ENV).stdout
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    require(info.st_uid == 0 and not info.st_mode & 0o022 and
+            (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)))
+
+
+def capped(path, size=1048576):
+    with open(path, 'rb') as stream:
+        body = stream.read(size + 1)
+    require(len(body) <= size)
+    return body
+
+
+def identity():
+    require(os.geteuid() == 0)
+    for path in (Path('/'), Path('/etc'), Path('/etc/rockos'), Path('/usr/share/rockos'), ROOT):
+        trusted(path, True)
+    for path in (Path('/etc/rockos/profile'), Path('/usr/share/rockos/runtime-manifest.json'), ROOT / 'runtime.json'):
+        trusted(path)
+    config = json.loads(capped(ROOT / 'runtime.json', 1024))
+    require(config in ({'schema_version': 1, 'environment': 'native', 'interface': 'eth0'},
+                       {'schema_version': 1, 'environment': 'vm', 'interface': 'eth0'}))
+    require(capped('/etc/rockos/profile', 128).strip() == b'standalone-development')
+    runtime = json.loads(capped('/usr/share/rockos/runtime-manifest.json'))
+    require(runtime['profile'] == 'standalone-development' and runtime['application_measured_sha256'] == PIN)
+    entries = json.loads(call(['findmnt', '--json', '--target', '/', '--output', 'TARGET,FSTYPE,SOURCE,OPTIONS']))['filesystems']
+    require(len(entries) == 1 and entries[0]['target'] == '/' and entries[0]['fstype'] == 'ext4'
+            and 'ro' in entries[0]['options'].split(','))
+    if config['environment'] == 'native':
+        model = capped('/proc/device-tree/model', 256).rstrip(b'\x00')
+        compatible = capped('/proc/device-tree/compatible', 1024).split(b'\x00')
+        require(b'ODROID-M1S' in model and b'rockchip,rk3566' in compatible)
+        require(re.fullmatch(r'/dev/mmcblk[0-9]+p2', entries[0]['source']) is not None)
+    else:
+        require(capped('/proc/device-tree/model', 256).rstrip(b'\x00') == b'linux,dummy-virt')
+        require(entries[0]['source'] == '/dev/vda2')
+    run_mount = json.loads(call(['findmnt', '--json', '--target', str(ROOT), '--output', 'FSTYPE,OPTIONS']))['filesystems'][0]
+    require(run_mount['fstype'] == 'tmpfs' and 'noexec' in run_mount['options'].split(','))
+    require(os.readlink('/proc/self/ns/user') == os.readlink('/proc/1/ns/user'))
+    return config
+
+
+def syscall(name, *args):
+    require(getattr(LIBC, name)(*args) == 0)
+
+
+def setns(fd, kind):
+    syscall('setns', fd, kind)
+
+
+def root_links_down():
+    return all(not int((path / 'flags').read_text().strip(), 16) & 1
+               for path in Path('/sys/class/net').iterdir() if path.name != 'lo')
+
+
+def move_link(index, pid):
+    # RTM_NEWLINK/IFLA_NET_NS_PID: move the down interface atomically, no veth,
+    # bridge, root address, root listener or root route ever created.
+    attr = struct.pack('HHI', 8, 19, pid)
+    body = struct.pack('BBHiII', socket.AF_UNSPEC, 0, 0, index, 0, 0) + attr
+    packet = struct.pack('IHHII', 16 + len(body), 16, 1 | 4, 1, 0) + body
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as sock:
+        sock.settimeout(3)
+        sock.bind((0, 0))
+        sock.send(packet)
+        response = sock.recv(4096)
+    require(len(response) >= 20 and struct.unpack_from('H', response, 4)[0] == 2
+            and struct.unpack_from('i', response, 16)[0] == 0)
+
+
+def busybox(*args):
+    return [str(EXEC / 'bin/busybox'), *args]
+
+
+def dynamic(name, *args):
+    return [str(EXEC / 'libraries/ld-linux-aarch64.so.1'), '--library-path',
+            str(EXEC / 'libraries'), str(EXEC / 'bin' / name), *args]
+
+
+def lease(event):
+    # DHCP supplies untrusted environment strings; no string reaches a shell or
+    # filesystem name. DNS, hostname, routes and other server options ignored.
+    require(os.geteuid() == 0 and os.environ.get('interface') == 'eth0')
+    require(os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net'))
+    if event in ('deconfig', 'nak'):
+        call(busybox('ip', '-4', 'addr', 'flush', 'dev', 'eth0'))
+        (ROOT / 'lease.json').unlink(missing_ok=True)
+    elif event in ('bound', 'renew'):
+        address = ipaddress.IPv4Address(os.environ['ip'])
+        require(not address.is_unspecified and not address.is_multicast and not address.is_loopback)
+        network = ipaddress.IPv4Network(str(address) + '/' + os.environ['subnet'], strict=False)
+        call(busybox('ip', '-4', 'addr', 'flush', 'dev', 'eth0'))
+        call(busybox('ip', 'addr', 'add', str(address) + '/' + str(network.prefixlen), 'dev', 'eth0'))
+        temporary = ROOT / 'lease.new'
+        temporary.write_text(json.dumps({'address': str(address)}))
+        temporary.replace(ROOT / 'lease.json')
+
+
+def notify(message):
+    address = os.environ.get('NOTIFY_SOCKET')
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect('\x00' + address[1:] if address.startswith('@') else address)
+            sock.sendall(message.encode())
+
+
+def serve():
+    identity()
+    # A new service invocation must never disturb an existing controller.
+    server_lock = open(ROOT / 'server.lock', 'a')
+    fcntl.flock(server_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    require(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
+    require(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+    require(root_links_down())
+    # udev may still be enumerating. Only the exact sole Ethernet device is
+    # accepted; never pick an arbitrary first interface or enable Wi-Fi/USB LAN.
+    deadline = time.monotonic() + 5
+    while not Path('/sys/class/net/eth0').exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    links = [p for p in Path('/sys/class/net').iterdir() if p.name != 'lo']
+    require(len(links) == 1 and links[0].name == 'eth0')
+    require((links[0] / 'device').exists() and (links[0] / 'type').read_text().strip() == '1')
+    index = socket.if_nametoindex('eth0')
+    # These files are RAM-only and may remain after SIGKILL. Regenerate the
+    # server identity for every service start, never silently reuse it.
+    for name in ('lease.json', 'lease.new', 'ready.json', 'hostkey'):
+        path = ROOT / name
+        if path.exists():
+            trusted(path)
+            path.unlink()
+    for name in ('controller.py', 'observer.py', 'authorized_keys'):
+        trusted(ROOT / name)
+    public = capped(ROOT / 'authorized_keys', 1024).decode().strip().split()
+    require(len(public) == 2 and public[0] == 'ssh-ed25519')
+    blob = base64.b64decode(public[1], validate=True)
+    require(len(blob) == 51 and blob[:19] == b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+    syscall('unshare', 0x00020000)  # CLONE_NEWNS
+    call(['mount', '--make-rprivate', '/'])
+    EXEC.mkdir(mode=0o700, exist_ok=True)
+    trusted(EXEC, True)
+    require(not any(EXEC.iterdir()))
+    call(['mount', '-t', 'tmpfs', '-o', 'rw,exec,nosuid,nodev,size=32M,mode=0700', 'rockos-management-exec', str(EXEC)])
+    for name in ('bin', 'libraries'):
+        shutil.copytree(ROOT / name, EXEC / name)
+    hook = EXEC / 'lease'
+    hook.write_text('#!/bin/sh\nexec /usr/bin/python3 -I /run/rockos-management/controller.py lease "$1"\n')
+    hook.chmod(0o700)
+    # Account exceptions exist only inside this daemon's mount namespace. PID1,
+    # kiosk and observer retain the original locked/no-login account databases.
+    home = ROOT / 'home'
+    (home / '.ssh').mkdir(parents=True, mode=0o700, exist_ok=True)
+    trusted(home, True)
+    trusted(home / '.ssh', True)
+    home.chmod(0o700)
+    auth = home / '.ssh/authorized_keys'
+    auth.write_text('no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,command="/usr/bin/python3 -I /run/rockos-management/controller.py dispatch" ' + ' '.join(public) + '\n')
+    auth.chmod(0o600)
+    for name, replacement in (
+            ('passwd', 'root:x:0:0:RockOS development:' + str(home) + ':/bin/sh'),
+            ('shadow', 'root:management-public-key-only:1:0:99999:7:::')):
+        lines = Path('/etc/' + name).read_text().splitlines()
+        require(sum(line.startswith('root:') for line in lines) == 1)
+        overlay = ROOT / name
+        overlay.write_text('\n'.join(replacement if line.startswith('root:') else line for line in lines) + '\n')
+        overlay.chmod(0o600 if name == 'shadow' else 0o644)
+        call(['mount', '--bind', str(overlay), '/etc/' + name])
+        call(['mount', '-o', 'remount,bind,ro', '/etc/' + name])
+    # Dropbear validates the configured shell against /etc/shells where present.
+    shells = ROOT / 'shells'
+    shells.write_text('/bin/sh\n')
+    shells.chmod(0o644)
+    if Path('/etc/shells').exists():
+        call(['mount', '--bind', str(shells), '/etc/shells'])
+        call(['mount', '-o', 'remount,bind,ro', '/etc/shells'])
+    root_net = os.open('/proc/1/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+    syscall('unshare', 0x40000000)  # CLONE_NEWNET
+    own_net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+    # rtnetlink uses the destination namespace of this separate holder process,
+    # while the controller briefly returns to root to perform the move.
+    holder = subprocess.Popen(['/bin/sleep', '10'], env=ENV)
+    try:
+        setns(root_net, 0x40000000)
+        move_link(index, holder.pid)
+    finally:
+        setns(own_net, 0x40000000)
+        holder.terminate()
+        holder.wait(timeout=3)
+        os.close(root_net)
+        os.close(own_net)
+    # sysfs's network view belongs to its mounting netns. Remount privately so
+    # DHCP/interface enumeration describes management, never PID1's namespace.
+    call(['mount', '-t', 'sysfs', '-o', 'ro,nosuid,nodev,noexec', 'sysfs', '/sys'])
+    children = []
+    def stopped(_number, _frame):
+        raise InterruptedError()
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
+    try:
+        call(busybox('ip', 'link', 'set', 'dev', 'lo', 'up'))
+        # Never autoconfigure IPv6 or expose a second address family.
+        for path in ('all', 'default', 'eth0'):
+            setting = Path('/proc/sys/net/ipv6/conf/' + path + '/disable_ipv6')
+            if setting.exists():
+                setting.write_text('1\n')
+        call(busybox('ip', 'link', 'set', 'dev', 'eth0', 'up'))
+        dhcp = subprocess.Popen(busybox('udhcpc', '-f', '-n', '-t', '5', '-T', '3', '-i', 'eth0',
+                                      '-s', str(hook)), env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        children.append(dhcp)
+        deadline = time.monotonic() + 20
+        while not (ROOT / 'lease.json').exists():
+            require(dhcp.poll() is None and time.monotonic() < deadline)
+            time.sleep(0.1)
+        address = str(ipaddress.IPv4Address(json.loads(capped(ROOT / 'lease.json', 128))['address']))
+        key = ROOT / 'hostkey'
+        call(dynamic('dropbearkey', '-t', 'ed25519', '-f', str(key)))
+        key.chmod(0o600)
+        output = call(dynamic('dropbearkey', '-y', '-f', str(key)))
+        lines = [line.split() for line in output.splitlines() if line.startswith('ssh-ed25519 ')]
+        require(len(lines) == 1)
+        host_public = lines[0][:2]
+        fingerprint = base64.b64encode(hashlib.sha256(base64.b64decode(host_public[1], validate=True)).digest()).decode().rstrip('=')
+        # Dropbear re-execs its binary for each connection. Loader CLI options
+        # do not survive that exec; keep its private dependency path in the
+        # daemon environment. Dispatch removes it before entering PID1 mounts.
+        server = subprocess.Popen(dynamic('dropbear', '-F', '-E', '-s', '-j', '-k', '-T', '1', '-I', '240',
+                                           '-p', '0.0.0.0:22', '-r', str(key), '-P', str(ROOT / 'dropbear.pid'),
+                                           '-c', '/usr/bin/python3 -I /run/rockos-management/controller.py dispatch'),
+                                  env=dict(ENV, LD_LIBRARY_PATH=str(EXEC / 'libraries')),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        children.append(server)
+        # A successful bind is required before telling PID1 and the operator.
+        deadline = time.monotonic() + 3
+        while True:
+            require(server.poll() is None and time.monotonic() < deadline)
+            try:
+                with socket.create_connection((address, 22), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        print('ROCKOS MANAGEMENT CONNECTED DEVELOPMENT PUBLIC VECTORS ONLY NOT DEVICE-OFFLINE CERTIFICATION', flush=True)
+        print('ROCKOS MANAGEMENT HOSTKEY ' + ' '.join(host_public), flush=True)
+        print('ROCKOS MANAGEMENT FINGERPRINT SHA256:' + fingerprint, flush=True)
+        print('ROCKOS MANAGEMENT ADDRESS ' + address + ' PORT 22', flush=True)
+        print('ROCKOS MANAGEMENT VERIFY HOST KEY VIA TRUSTED CONSOLE ON EVERY BOOT', flush=True)
+        (ROOT / 'ready.json').write_text(json.dumps({'pid': os.getpid(), 'address': address, 'fingerprint': 'SHA256:' + fingerprint}))
+        notify('READY=1\nSTATUS=Connected development; not device-offline certified')
+        while True:
+            require(all(child.poll() is None for child in children))
+            time.sleep(0.5)
+    finally:
+        # Drop the physical carrier administratively before the last namespace
+        # holder disappears and Linux returns the interface to the root netns.
+        try:
+            call(busybox('ip', 'link', 'set', 'dev', 'eth0', 'down'))
+        except Exception:
+            pass
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        (ROOT / 'ready.json').unlink(missing_ok=True)
+        (ROOT / 'hostkey').unlink(missing_ok=True)
+
+
+def status(config):
+    ready = json.loads(capped(ROOT / 'ready.json', 1024))
+    pid = ready['pid']
+    require(isinstance(pid, int) and pid > 1)
+    states = {name: call(['systemctl', 'show', unit, '--property=ActiveState', '--value']).strip()
+              for name, unit in (('prepare', PREPARE), ('seat', SEAT), ('session', SESSION))}
+    require(all(value in ('active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading') for value in states.values()))
+    return {'schema_version': 1, 'mode': 'connected-development', 'environment': config['environment'],
+            'whole_device_offline_certified': False, 'root_links_down': root_links_down(),
+            'management_namespace_isolated': os.readlink('/proc/' + str(pid) + '/ns/net') != os.readlink('/proc/1/ns/net'),
+            'kiosk': states, 'qualify_stops_kiosk': True}
+
+
+def command(action):
+    config = identity()
+    require(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
+    require(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+    require(root_links_down())
+    with open(ROOT / 'command.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == 'qualify':
+            print('MANAGEMENT NOTE connected_development_not_device_offline_certification', flush=True)
+            print('MANAGEMENT NOTE qualify_stops_kiosk', flush=True)
+            result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'observer.py'), '--duration', '30',
+                                     '--environment', config['environment']], env=ENV,
+                                    timeout=150 if config['environment'] == 'vm' else 65)
+            return result.returncode
+        if action in ('stop', 'restart'):
+            call(['systemctl', 'stop', SESSION, SEAT, PREPARE], timeout=25)
+        if action == 'restart':
+            call(['systemctl', 'reset-failed', PREPARE, SEAT, SESSION])
+            call(['systemctl', 'start', SESSION], timeout=200 if config['environment'] == 'vm' else 40)
+        elif action == 'crash':
+            call(['systemctl', 'kill', '--signal=KILL', '--kill-whom=all', SESSION])
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                states = status(config)['kiosk']
+                if all(value in ('inactive', 'failed') for value in states.values()):
+                    break
+                time.sleep(0.1)
+            require(all(value in ('inactive', 'failed') for value in status(config)['kiosk'].values()))
+        report = status(config)
+        report['command'] = action
+        print(json.dumps(report, sort_keys=True), flush=True)
+        return 0
+
+
+def main():
+    os.umask(0o077)
+    require(len(sys.argv) >= 2)
+    action = sys.argv[1]
+    if action == 'dispatch':
+        require(len(sys.argv) == 2 and os.geteuid() == 0)
+        original = os.environ.get('SSH_ORIGINAL_COMMAND', '')
+        require(original in ACTIONS and not os.environ.get('SSH_TTY'))
+        # No user string is interpreted by a shell. The observer must see the
+        # ORIGINAL PID1 mount/net policy, not our private account/network views.
+        argv = ['nsenter', '--mount=/proc/1/ns/mnt', '--net=/proc/1/ns/net', '--',
+                '/usr/bin/python3', '-I', str(ROOT / 'controller.py'), 'command', original]
+        os.execve('/usr/bin/nsenter', argv, ENV)
+    if action == 'command':
+        require(len(sys.argv) == 3 and sys.argv[2] in ACTIONS)
+        return command(sys.argv[2])
+    if action == 'lease':
+        require(len(sys.argv) == 3)
+        lease(sys.argv[2])
+        return 0
+    require(action == 'serve' and len(sys.argv) == 2)
+    serve()
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        # Never echo attacker commands, environment, journals or private keys.
+        print('ROCKOS MANAGEMENT REFUSED OR UNAVAILABLE', file=sys.stderr, flush=True)
+        sys.exit(1)

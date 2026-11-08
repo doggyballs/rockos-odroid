@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Exercise actual isolated Ethernet SSH in QEMU; not native or offline certification."""
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+
+BASE = Path(__file__).resolve().parent.parent
+VM = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/qualify-sd-vm')))
+IMAGE = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/build-sd-management')))
+SHARED = IMAGE.SHARED
+require = VM.require
+
+# Independent trusted-serial monitor, running in PID1's namespaces, not over SSH.
+# The unchanged shared observer is invoked through the real remote qualify command.
+WATCHDOG = r'''import os
+import json
+from pathlib import Path
+import time
+
+def check(ok):
+    if not ok:
+        raise RuntimeError('management isolation failure')
+
+try:
+    check(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
+    check(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+    for tick in range(880):
+        check({p.name for p in Path('/sys/class/net').iterdir()} == {'lo'})
+        for name in ('tcp', 'tcp6', 'udp', 'udp6'):
+            lines = Path('/proc/net/' + name).read_text().splitlines()[1:]
+            check(not lines)
+        mounts = [line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+        check(any(row[4] == '/run' and 'noexec' in row[5].split(',') for row in mounts))
+        ready = json.loads(Path('/run/rockos-management/ready.json').read_text())
+        pid = ready['pid']
+        check(type(pid) is int and pid > 1)
+        check(os.readlink('/proc/' + str(pid) + '/ns/net') != os.readlink('/proc/1/ns/net'))
+        check(os.readlink('/proc/' + str(pid) + '/ns/mnt') != os.readlink('/proc/1/ns/mnt'))
+        links = Path('/proc/' + str(pid) + '/net/dev').read_text().splitlines()[2:]
+        check({line.split(':')[0].strip() for line in links} == {'lo', 'eth0'})
+        private_mounts = [line.split() for line in Path('/proc/' + str(pid) + '/mountinfo').read_text().splitlines()]
+        check(any(row[4] == '/run/rockos-management/exec' and 'noexec' not in row[5].split(',')
+                  and {'nosuid', 'nodev'}.issubset(row[5].split(',')) and row[row.index('-') + 1] == 'tmpfs'
+                  for row in private_mounts))
+        check(not any(row[4] == '/run/rockos-management/exec' for row in mounts))
+        print('MANAGEMENT VM HEARTBEAT ' + str(tick), flush=True)
+        time.sleep(1)
+    raise RuntimeError('monitor deadline')
+except Exception:
+    print('MANAGEMENT VM FAIL', flush=True)
+'''
+
+
+class Serial:
+    def __init__(self, stream):
+        self.stream = stream
+        self.hostkey = None
+        self.fingerprint = None
+        self.address = None
+        self.heartbeat = -1
+        self.failed = False
+        self.records = []
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        pending = b''
+        while True:
+            data = os.read(self.stream.fileno(), 4096)
+            if not data:
+                return
+            pending += data
+            while b'\n' in pending:
+                raw, pending = pending.split(b'\n', 1)
+                line = raw.decode('ascii', errors='replace').strip('\r')
+                # journal+console adds the kernel timestamp and process label;
+                # the independent watchdog writes bare records to the serial TTY.
+                line = re.sub(r'^\[\s*[0-9]+\.[0-9]+\] python3\[[0-9]+\]: (?=ROCKOS MANAGEMENT )',
+                              '', line)
+                if re.fullmatch(r'ROCKOS MANAGEMENT HOSTKEY ssh-ed25519 [A-Za-z0-9+/]+={0,2}', line):
+                    value = line.removeprefix('ROCKOS MANAGEMENT HOSTKEY ')
+                    if self.hostkey is not None and self.hostkey != value:
+                        self.failed = True
+                    self.hostkey = value
+                elif re.fullmatch(r'ROCKOS MANAGEMENT FINGERPRINT SHA256:[A-Za-z0-9+/]+', line):
+                    self.fingerprint = line.rsplit(' ', 1)[1]
+                elif line == 'ROCKOS MANAGEMENT ADDRESS 10.0.2.15 PORT 22':
+                    self.address = '10.0.2.15'
+                elif re.fullmatch(r'MANAGEMENT VM HEARTBEAT [0-9]+', line):
+                    self.heartbeat = int(line.rsplit(' ', 1)[1])
+                elif line == 'MANAGEMENT VM FAIL' or line.startswith('VM INIT FAIL '):
+                    self.failed = True
+                elif len(line) < 256 and VM.PROTOCOL.fullmatch(line):
+                    if len(self.records) < 4096:
+                        self.records.append(line)
+                    if line.endswith('FAIL'):
+                        self.failed = True
+            if len(pending) > 4096:
+                pending = b''
+
+    def wait(self, predicate, process, timeout=300):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            require(not self.failed and process.poll() is None, 'Guest failed or exited')
+            if predicate():
+                return
+            time.sleep(0.2)
+        raise RuntimeError('Guest readiness deadline exceeded')
+
+
+def management_files(image_fd, manifest, work):
+    require(manifest.get('schema_version') == 1 and manifest.get('mode') == 'ethernet-management'
+            and manifest.get('runtime_profile') == 'standalone-development', 'Expected management image manifest')
+    with os.fdopen(os.dup(image_fd), 'rb') as source:
+        require(SHARED['digest'](source, 0, SHARED['BOOT_OFFSET']) == manifest['immutable_prefix_sha256']
+                and SHARED['digest'](source, VM.ROOT_OFFSET, VM.ROOT_SIZE) == manifest['immutable_rootfs_sha256'],
+                'Immutable region identity mismatch')
+        boot = work / 'boot.ext2'
+        SHARED['extract_region'](source, boot, SHARED['BOOT_OFFSET'], SHARED['BOOT_SIZE'])
+    SHARED['dump'](boot, '/initrd.img', work / 'native-initrd.img')
+    boot.unlink()
+    require(VM.digest(work / 'native-initrd.img') == manifest['boot_files_sha256']['initrd.img'],
+            'Image initramfs mismatch')
+    records = SHARED['unpack_initrd']((work / 'native-initrd.img').read_bytes())
+    prefix = 'management-seed/rockos-management/'
+    files = {name.removeprefix(prefix): (body, mode) for name, body, mode, _ in records
+             if name.startswith(prefix) and stat.S_ISREG(mode)}
+    require('manifest.json' in files, 'Missing packaged management manifest')
+    require(hashlib.sha256(files['manifest.json'][0]).hexdigest() == manifest['management_payload_manifest_sha256'],
+            'Packaged payload manifest identity mismatch')
+    payload_manifest = json.loads(files['manifest.json'][0])
+    require(payload_manifest['schema_version'] == 1, 'Invalid payload manifest')
+    expected = {'manifest.json'}
+    for record in payload_manifest['files']:
+        name = record['path']
+        require(name not in expected and name in files, 'Duplicate or missing payload record')
+        expected.add(name)
+        body, mode = files[name]
+        require(stat.S_IMODE(mode) == record['mode'] and hashlib.sha256(body).hexdigest() == record['sha256'],
+                'Packaged payload mode/hash mismatch')
+    require(set(files) == expected, 'Unlisted payload member')
+    require(files['observer.py'][0] == (BASE / 'scripts/rockos-qualify').read_bytes(),
+            'Packaged observer differs from unchanged shared observer')
+    require(json.loads(files['runtime.json'][0]) ==
+            {'schema_version': 1, 'environment': 'native', 'interface': 'eth0'}, 'Wrong runtime identity')
+    require(hashlib.sha256(next(body for name, body, _, _ in records if name == 'init')).hexdigest()
+            == manifest['init_sha256'], 'Packaged init identity mismatch')
+    return files
+
+
+def ssh_command(port, client, known_hosts, command=None, options=()):
+    args = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(client),
+            '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(known_hosts),
+            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=10',
+            '-o', 'ConnectionAttempts=1', '-o', 'LogLevel=ERROR', *options, 'root@127.0.0.1']
+    if command is not None:
+        args.append(command)
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=240)
+
+
+def exercise(process, serial, work, port, client, wrong_client, report):
+    serial.wait(lambda: serial.hostkey and serial.fingerprint and serial.address
+                and serial.heartbeat >= 0, process)
+    key_bytes = base64.b64decode(serial.hostkey.split()[1], validate=True)
+    fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(key_bytes).digest()).decode().rstrip('=')
+    require(fingerprint == serial.fingerprint, 'Trusted serial host-key fingerprint mismatch')
+    known = work / 'known_hosts'
+    VM.write_new(known, ('[127.0.0.1]:' + str(port) + ' ' + serial.hostkey + '\n').encode())
+    report['host_key_fingerprint'] = fingerprint
+    report['host_key_trust'] = 'Pinned from the local QEMU trusted serial pipe; never TOFU or disabled checking'
+
+    def check(name, ok):
+        report['checks'][name] = bool(ok)
+        require(ok and not serial.failed, 'Remote management acceptance failed')
+
+    def allowed(command):
+        result = ssh_command(port, client, known, command)
+        check('allowed-' + command, result.returncode == 0)
+        require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
+        return result.stdout.decode('ascii')
+
+    def status():
+        value = json.loads(allowed('status'))
+        check('status-connected-development', value.get('mode') == 'connected-development')
+        check('status-vm-identity', value.get('environment') == 'vm')
+        check('root-links-down', value.get('root_links_down') is True)
+        check('management-network-namespace', value.get('management_namespace_isolated') is True)
+        check('management-not-offline-claim', value.get('whole_device_offline_certified') is False
+              and value.get('qualify_stops_kiosk') is True)
+        return value
+
+    def kiosk_state(label, active):
+        states = status().get('kiosk', {})
+        check(label, set(states) == {'prepare', 'seat', 'session'} and
+              all(value == 'active' if active else value in ('inactive', 'failed')
+                  for value in states.values()))
+
+    kiosk_state('initial-kiosk-active', True)
+    result = ssh_command(port, wrong_client, known, 'status')
+    check('wrong-client-key-denied', result.returncode == 255 and b'Permission denied' in result.stderr)
+    result = ssh_command(port, client, known, 'status',
+                         ('-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
+                          '-o', 'NumberOfPasswordPrompts=0'))
+    check('password-auth-denied', result.returncode == 255 and b'Permission denied' in result.stderr)
+    wrong_known = work / 'wrong_known_hosts'
+    wrong_public = Path(str(wrong_client) + '.pub').read_text().split()
+    VM.write_new(wrong_known, ('[127.0.0.1]:' + str(port) + ' ' + ' '.join(wrong_public[:2]) + '\n').encode())
+    result = ssh_command(port, client, wrong_known, 'status')
+    check('wrong-host-key-denied', result.returncode == 255 and
+          (b'Host key verification failed' in result.stderr or b'HOST IDENTIFICATION HAS CHANGED' in result.stderr))
+    for name, command in (('shell', None), ('arbitrary-command', 'id'), ('command-injection', 'status; id'),
+                          ('reboot', 'reboot'), ('scp', 'scp -t /tmp/test')):
+        result = ssh_command(port, client, known, command)
+        check(name + '-denied', result.returncode != 0 and result.returncode != 255)
+    result = ssh_command(port, client, known, 'sftp', ('-s',))
+    check('sftp-denied', result.returncode != 0)
+    # PTY/forwarding refusal may close the client before its remote command
+    # exits. Use a refused command so these probes cannot hold the action lock.
+    result = ssh_command(port, client, known, 'id', ('-tt',))
+    check('pty-denied', b'PTY allocation request failed' in result.stderr)
+    result = ssh_command(port, client, known, None, ('-W', '127.0.0.1:22'))
+    check('direct-forward-denied', result.returncode != 0 and
+          (b'Administratively prohibited' in result.stderr or b'administratively prohibited' in result.stderr
+           or b'forwarding failed' in result.stderr))
+    result = ssh_command(port, client, known, 'id',
+                         ('-o', 'ExitOnForwardFailure=yes', '-R', '0:127.0.0.1:22'))
+    check('remote-forward-denied', result.returncode != 0 and b'forwarding failed' in result.stderr)
+    # Destructive kiosk operations are deliberately sequential; never overlap qualification.
+    result = ssh_command(port, client, known, 'qualify')
+    require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
+    qualification = result.stdout.decode('ascii').splitlines()
+    accepted = [line for line in qualification if len(line) <= 256 and VM.PROTOCOL.fullmatch(line)]
+    report['observer_records'] = accepted
+    check('allowed-qualify', result.returncode == 0)
+    required = {'QUALIFICATION PASS', 'QUALIFICATION END',
+                'QUALIFICATION BEGIN environment=vm duration_seconds=30'}
+    required.update('QUALIFICATION CHECK ' + name + ' PASS' for name in (
+        'browser_observed', 'inner_confinement', 'inner_host_surfaces_hidden', 'inner_runtime_read_only',
+        'session_paths_gone', 'root_read_only', 'root_write_denied', 'volatile_tmpfs'))
+    check('unchanged-observer-confinement', required.issubset(accepted)
+          and not any(line.endswith('FAIL') for line in accepted))
+    report['qualification_stops_kiosk'] = True
+    kiosk_state('qualify-stopped-kiosk', False)
+    allowed('restart')
+    kiosk_state('restart-after-qualify-active', True)
+    allowed('stop')
+    kiosk_state('stop-cleanup', False)
+    allowed('restart')
+    kiosk_state('restart-after-stop-active', True)
+    allowed('crash')
+    kiosk_state('crash-cleanup', False)
+    allowed('restart')
+    kiosk_state('restart-after-crash-active', True)
+    allowed('stop')
+    kiosk_state('final-stop-cleanup', False)
+    previous = serial.heartbeat
+    serial.wait(lambda: serial.heartbeat > previous, process, timeout=15)
+    check('independent-root-network-monitor', not serial.failed and serial.heartbeat > previous)
+    check('packaged-preparation', 'VM CHECK packaged-preparation PASS' in serial.records)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path)
+    parser.add_argument('--sha256', required=True)
+    parser.add_argument('--output-dir', required=True, type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(os.geteuid() != 0 and re.fullmatch('[0-9a-f]{64}', args.sha256), 'Unprivileged pinned input required')
+    image, output = VM.safe_path(args.image), VM.safe_path(args.output_dir)
+    require(any(output.is_relative_to(BASE / root) for root in ('artifacts', 'build'))
+            and output.parent.is_dir() and not os.path.lexists(output), 'New ignored evidence directory required')
+    manifest = SHARED['bounded_json'](Path(str(image) + '.json'))
+    require(manifest['sha256'] == args.sha256 and manifest['bytes'] == VM.ROOT_OFFSET + VM.ROOT_SIZE,
+            'Image manifest mismatch')
+    tools = BASE / 'artifacts/standalone-smoke-tools'
+    qemu = VM.regular(tools / 'usr/bin/qemu-system-aarch64')
+    libraries = tools / 'usr/lib/x86_64-linux-gnu'
+    kernels = list((BASE / 'artifacts/standalone-smoke-kernel/boot').glob('vmlinuz-*'))
+    require(len(kernels) == 1, 'One retained ARM64 VM kernel required')
+    source_kernel = VM.regular(kernels[0])
+    modules = VM.module_inputs(BASE / 'artifacts/standalone-smoke-kernel/lib/modules' /
+                              source_kernel.name.removeprefix('vmlinuz-'))
+    busybox = VM.regular(BASE / 'artifacts/sd-vendor-inputs/busybox-arm64')
+    observer = VM.regular(BASE / 'scripts/rockos-qualify')
+    builder = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/build-sd-image')))
+    fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size == manifest['bytes']
+                and VM.descriptor_digest(fd) == args.sha256, 'Image identity mismatch')
+        output.mkdir(mode=0o700)
+        report = {'schema_version': 1, 'verdict': 'FAIL', 'image_sha256': args.sha256,
+                  'environment': 'qemu-arm64-connected-development-not-native', 'checks': {},
+                  'management_exception': 'Physical-equivalent Ethernet lives in management netns; this is NOT device-offline certification',
+                  'overrides': VM.OVERRIDES[:11] + [
+                      'One QEMU ARM64 TCG boot with user networking; only host loopback SSH port is forwarded',
+                      'Image management payload/unit reused; RAM-only test client public key and environment=vm replace native values',
+                      'Independent trusted-serial watchdog continuously checks root network and /run noexec',
+                      'Remote qualify invokes unchanged observer in PID1 network namespace and stops kiosk'],
+                  'inputs': {'runner_sha256': VM.digest(Path(__file__)), 'qemu_sha256': VM.digest(qemu),
+                             'kernel_sha256': VM.digest(source_kernel), 'observer_sha256': VM.digest(observer),
+                             'busybox_sha256': VM.digest(busybox),
+                             'modules': {str(p.relative_to(BASE)): VM.digest(p) for p, _ in modules}},
+                  'claims_excluded': ['native boot/display/touch', 'whole-device offline certification',
+                                      'physical power loss', 'secure RAM erasure', 'production readiness']}
+        try:
+            # Large initramfs/kernel/snapshot files never consume the small host root filesystem.
+            with tempfile.TemporaryDirectory(prefix='rockos-management-vm-', dir='/dev/shm') as temporary, \
+                    tempfile.TemporaryDirectory(prefix='.ephemeral-client-', dir=output) as key_directory:
+                work = Path(temporary)
+                files = management_files(fd, manifest, work)
+                # Only ssh-keygen/ssh access private contents; no reads, logs or retained keys.
+                client, wrong_client = Path(key_directory) / 'client', Path(key_directory) / 'wrong-client'
+                for key in (client, wrong_client):
+                    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'rockos-vm-public-test',
+                                    '-f', str(key)], check=True, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=20)
+                public = Path(str(client) + '.pub').read_text().split()
+                files['authorized_keys'] = ((' '.join(public[:2]) + '\n').encode(), stat.S_IFREG | 0o600)
+                files['runtime.json'] = (b'{"schema_version":1,"environment":"vm","interface":"eth0"}\n', stat.S_IFREG | 0o600)
+                seed = {'seed/run/' + name: item for name, item in IMAGE.ram_seed(files).items()}
+                initrd_data = VM.archive(builder, modules, busybox, observer, manifest['root_uuid'],
+                                         'management', guest=WATCHDOG, extra_seed=seed)
+                initrd = work / 'vm.cpio.gz'
+                VM.write_new(initrd, initrd_data)
+                report['vm_initramfs_sha256'] = hashlib.sha256(initrd_data).hexdigest()
+                kernel_data = source_kernel.read_bytes()
+                if kernel_data.startswith(b'\x1f\x8b'):
+                    kernel_data = gzip.decompress(kernel_data)
+                require(kernel_data[56:60] == b'ARM\x64', 'ARM64 kernel required')
+                kernel = work / 'Image'
+                VM.write_new(kernel, kernel_data)
+                with socket.socket() as listener:
+                    listener.bind(('127.0.0.1', 0))
+                    port = listener.getsockname()[1]
+                command = [str(qemu), '-machine', 'virt', '-accel', 'tcg', '-cpu', 'max',
+                           '-m', '2048', '-smp', '2', '-nodefaults', '-display', 'none',
+                           '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
+                           '-netdev', 'user,id=management,restrict=on,hostfwd=tcp:127.0.0.1:' + str(port) + '-:22',
+                           '-device', 'virtio-net-device,netdev=management', '-kernel', str(kernel), '-initrd', str(initrd),
+                           '-append', 'console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip panic=1 systemd.show_status=no',
+                           '-drive', 'if=none,id=sd,format=raw,snapshot=on,file=/proc/self/fd/' + str(fd),
+                           '-device', 'virtio-blk-device,drive=sd']
+                environment = os.environ.copy()
+                environment.update(LD_LIBRARY_PATH=str(libraries), TMPDIR=str(work))
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, env=environment, pass_fds=(fd,), start_new_session=True)
+                serial = Serial(process.stdout)
+                try:
+                    exercise(process, serial, work, port, client, wrong_client, report)
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                    serial.thread.join(timeout=5)
+                    process.stdout.close()
+                    report['serial_records'] = serial.records
+                report['checks']['source-image-unchanged'] = VM.descriptor_digest(fd) == args.sha256 and all(
+                    getattr(image.stat(), field) == getattr(info, field)
+                    for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+                if all(report['checks'].values()):
+                    report['verdict'] = 'PASS'
+        except (Exception, KeyboardInterrupt):
+            report['failure'] = 'Management VM acceptance failed or interrupted; raw guest/SSH diagnostics suppressed'
+        finally:
+            VM.write_new(output / 'verdict.json', (json.dumps(report, indent=2, sort_keys=True) + '\n').encode())
+        print('MANAGEMENT VM ' + report['verdict'])
+        return 0 if report['verdict'] == 'PASS' else 1
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Exception, KeyboardInterrupt):
+        print('MANAGEMENT VM FAIL: invalid input or unavailable prerequisite; no raw diagnostics retained.', file=sys.stderr)
+        sys.exit(1)

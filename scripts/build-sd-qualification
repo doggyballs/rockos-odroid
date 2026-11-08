@@ -219,7 +219,7 @@ def diagnostic_initrd(data, manifest, public_psbt=None):
         'diagnostic_init_sha256': hashlib.sha256(changed_init).hexdigest()}
 
 
-def assemble(args):
+def assemble(args, *, initrd_transform=None, report_transform=None):
     require(os.geteuid() != 0, 'Run unprivileged, never sudo or against a block device')
     os.umask(0o077)
     source_path, output = args.image.absolute(), args.output.absolute()
@@ -279,7 +279,8 @@ def assemble(args):
             dump(boot, '/' + name, work / name)
             require(file_digest(work / name) == manifest['boot_files_sha256'][name], 'Boot file hash mismatch')
         original_initrd = (work / 'initrd.img').read_bytes()
-        derived_initrd, observer_identity = diagnostic_initrd(original_initrd, manifest, public_psbt)
+        transform = diagnostic_initrd if initrd_transform is None else initrd_transform
+        derived_initrd, observer_identity = transform(original_initrd, manifest, public_psbt)
         replacement = work / 'diagnostic-initrd.img'
         replacement.write_bytes(derived_initrd)
         run(['debugfs', '-w', '-R', 'rm /initrd.img', str(boot)])
@@ -350,6 +351,8 @@ def assemble(args):
                     'Pinned synthetic public transaction only; fake ff txid, claimed 42000 input, 40000 output, 2000 fee, locktime 850000',
                     'One fixture is created only in RAM and exposed through the existing read-only payload bind; no transfer media or signing acceptance',
                     'Preparation ExecStartPost stages the fixture before dependent session startup; existing cleanup owns the whole payload directory'])
+            if report_transform is not None:
+                report = report_transform(report, manifest)
             report_path = Path(publishing) / 'manifest.json'
             report_path.write_text(json.dumps(report, indent=2) + '\n')
             os.chmod(image, 0o644)

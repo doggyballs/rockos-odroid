@@ -1209,3 +1209,92 @@ Verification: release/edge/commit previews rendered and invalid channel/moving-r
 Installer readiness: sufficient baseline to begin the companion CLI, not to ship a production appliance. Reuse the release verifier and guarded media-writing primitives where in scope; preserve explicit target confirmation, full readback, independent trust reporting and rollback. Release selection should be the default. Establish an attributable immutable upstream artifact route before enabling edge installation. Appliance-side offline import/activation/interruption recovery, source/licensing, verified boot and production qualification remain open. The requested CLI changes the proposed frontend, not these safety boundaries.
 
 Durable `artifacts/rockos-m1s-versioned-splash-20261108.img.xz` and adjacent `.img.json` are retained. XZ integrity and decompression to SHA-256 `6c3a41d5bd842f52c970066d26fdc302fc71b594bf2cc56ba3e15f615ff25e73` passed. The new uncompressed image remains in RAM. No flash was performed or native acceptance claimed for the lettering revision.
+
+#### Ethernet development management (P04-AUTO) — 2026-11-08
+
+Operator deferred the installer CLI, prioritized Ethernet-assisted hardening and
+placed the SD in its reader. No device writes, board reboot, native connection or
+eMMC changes were performed during this implementation.
+
+Implemented `prepare-management-payload`, `rockos-management`,
+`build-sd-management`, `qualify-management-vm` and `config/management/`.
+The payload uses the existing pinned Debian snapshot/keyring: APT verifies signed
+InRelease metadata and package checksums; selected ARM64 ELF dependencies,
+package/source records and license notices are retained. Only the existing
+development Ed25519 public key is packaged. Server keys are generated in guest
+RAM, with public key/fingerprint/address reported to the trusted console on each
+service start. Network discovery is not host authentication.
+
+The controller moves down `eth0` into its own network namespace before enabling
+IPv4 DHCP and SSH. It ignores DHCP DNS/default-route options, privately overlays
+the root account for key authentication, and executes staged binaries on its own
+tmpfs mount; PID1 retains its original accounts, read-only root, noexec `/run`
+and no physical network interface while management is active. The browser's
+existing network/sandbox policy is unchanged. Exact forced commands are
+`status`, `qualify`, `restart`, `stop`, `crash`; they enter PID1 mount/network
+namespaces before the unchanged observer or kiosk-only service actions.
+Concurrent actions are refused. Qualification stops the kiosk; restart is
+explicit. Normal management shutdown downs Ethernet and removes the RAM host key.
+Production images do not gain this payload or service.
+
+Final candidate `/dev/shm/rockos-m1s-management-20261108.img` is 2298478592 bytes,
+SHA-256 `00f74c91771f3f93ff26e97f235c5d933809908ffd9e4f3b15e93b43abc32592`.
+Source is the versioned-splash image
+`6c3a41d5bd842f52c970066d26fdc302fc71b594bf2cc56ba3e15f615ff25e73`.
+Payload manifest SHA-256
+`a56c96480e9e01f9c74fd709cb81c18e8a57638e5993e1ede7716197a59e3cac`.
+The builder checked both filesystems and byte-identical root/firmware regions,
+kernel, DTB and boot scripts; only initramfs and ext2 allocation metadata changed.
+The title/version splash is retained, not newly accepted on physical HDMI.
+
+Actual ARM64 QEMU SSH/lifecycle run passed:
+`artifacts/management-vm-20261108-serialized/verdict.json`.
+All 34 transport/lifecycle checks and all 35 unchanged observer checks passed.
+SSH authenticated with a generated test client key and a host key pinned from
+the independent trusted serial pipe. Wrong client keys, passwords, wrong host
+keys, shell/arbitrary/injected commands, reboot, SCP/SFTP, PTY allocation and
+direct/remote forwarding were denied. Remote qualification proved browser
+confinement/network-socket denial, original PID1 namespaces, read-only root/write
+denial, volatile storage, canary cleanup and stopped session/process/path cleanup.
+Subsequent explicit restart, normal stop, restart, forced kiosk crash, restart
+and final stop passed. An independent serial watchdog continuously checked root
+network isolation and private executable mount separation. The source image
+remained unchanged. Ephemeral VM client private keys were removed automatically.
+
+Failures found before acceptance: the VM fixture initially retained a public-key
+comment unlike the normalized packaged key; trusted serial parsing did not
+recognize journal+console framing; Dropbear's per-connection re-exec lost the
+loader CLI library path. The runtime now supplies its private dependency path
+in the daemon environment and clears it before entering PID1 mounts. PTY/remote
+forwarding denial probes also launched `status` while the client exited early,
+leaving its action lock briefly held: a subsequent `qualify` correctly refused
+overlap. Those denial probes now request a refused command, so they cannot race
+the intentionally serialized lifecycle sequence. Failed qualification protocol
+records are retained before checking the remote exit code. No observer check or
+application confinement policy was relaxed to obtain PASS.
+
+Final guarded `flash-sd --check` passed for `/dev/sdb`,15931539456 bytes, USB reader
+serial000000002961, with partitions unmounted and no writes. Reader serial is
+not unique card identity; actual flashing still requires exclusive access,
+fresh identity checks and exact operator confirmation without exchanging media.
+Preserve the accepted prototype-splash/trim3 rollback and eMMC.
+
+Limits: this is connected development, **not whole-device offline certification**.
+The VM uses its Debian kernel, virtual Ethernet and headless display overrides;
+it does not prove the vendor driver's native namespace behavior, physical boot,
+HDMI/touch, secure RAM erasure, power-loss recovery or production readiness.
+The next board boot must verify the displayed host fingerprint through a trusted
+local path before SSH, confirm the title/version splash, and establish native
+management access. Installer CLI remains deferred; native hardening gates remain
+open.
+
+Durable final archive and manifest:
+`artifacts/rockos-m1s-management-20261108.img.xz` and `.img.json`.
+XZ integrity, streaming decompression to the final image SHA-256, filesystem
+sync and byte-identical archive copy passed. The raw flash candidate and its
+manifest remain in `/dev/shm`; after a workstation reboot, decompress the
+durable archive there and copy its adjacent manifest before re-identifying media.
+The superseded, never-natively-accepted lettering-only compressed image was
+retired to make archive space; its metadata and visual evidence remain.
+Accepted prototype-splash and trim3 compressed rollback images remain untouched.
+Disposable diagnostic scripts and payload staging copies were removed.

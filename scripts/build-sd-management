@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Build an unflashed, connected-development initramfs derivative; never alter root."""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import runpy
+import stat
+import sys
+
+BASE = Path(__file__).resolve().parent.parent
+SHARED = runpy.run_path(str(BASE / 'scripts/build-sd-qualification'))
+require = SHARED['require']
+PREPARE_DROPIN = b'[Unit]\nWants=rockos-management.service\nAfter=rockos-management.service\n'
+LIMITATIONS = [
+    'CONNECTED DEVELOPMENT ONLY; Ethernet management is not device-offline certification',
+    'Only boot initramfs and ext2 allocation metadata change; immutable root, firmware, kernel, DTB and bootargs preserved',
+    'Management binaries execute on a separate private RAM tmpfs; /run stays noexec',
+    'Host private key exists only in guest RAM; operator must verify its serial public fingerprint on each boot',
+    'Root/application network prohibition and browser sandbox are unchanged',
+    'qualify runs the bounded public-vector observer and stops the kiosk; restart is explicit',
+    'No hardware writes, native display/touch acceptance, secure erasure or production security certification',
+]
+
+
+def payload(directory):
+    directory = directory.absolute()
+    require(directory.is_dir(), 'Management directory is missing')
+    for component in (directory, *directory.parents):
+        require(not component.is_symlink(), 'Symlink payload directory rejected')
+    with SHARED['regular'](directory / 'manifest.json') as stream:
+        manifest_bytes = stream.read(SHARED['MIB'] + 1)
+    require(len(manifest_bytes) <= SHARED['MIB'], 'Payload manifest exceeds bound')
+    manifest = json.loads(manifest_bytes)
+    require(manifest.get('schema_version') == 1 and isinstance(manifest.get('files'), list)
+            and manifest.get('provenance') and manifest.get('limitations'), 'Invalid payload manifest')
+    files = {}
+    total = 0
+    require(1 <= len(manifest['files']) <= 256, 'Payload file count exceeds bound')
+    for record in manifest['files']:
+        name, mode, expected = record['path'], record['mode'], record['sha256']
+        require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.+/-]+', name)
+                and str(PurePosixPath(name)) == name and not name.startswith('/')
+                and '..' not in PurePosixPath(name).parts and name not in files
+                and name != 'manifest.json', 'Unsafe or duplicate payload path')
+        require(type(mode) is int and mode in (0o400, 0o444, 0o600, 0o644, 0o700, 0o755)
+                and re.fullmatch('[0-9a-f]{64}', expected), 'Unsafe payload mode or digest')
+        path = directory / name
+        for parent in path.parents:
+            if parent == directory:
+                break
+            require(not parent.is_symlink(), 'Symlink payload parent rejected')
+        with SHARED['regular'](path) as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_IMODE(info.st_mode) == mode, 'Payload mode differs from manifest')
+            body = stream.read(24 * SHARED['MIB'] + 1)
+        total += len(body)
+        require(total <= 24 * SHARED['MIB'] and hashlib.sha256(body).hexdigest() == expected,
+                'Payload exceeds bound or hash mismatch')
+        files[name] = (body, stat.S_IFREG | mode)
+    required = {'controller.py', 'observer.py', 'authorized_keys', 'runtime.json',
+                'units/rockos-management.service'}
+    require(required.issubset(files), 'Incomplete management payload')
+    require(files['observer.py'][0] == (BASE / 'scripts/rockos-qualify').read_bytes(),
+            'Observer must be the unchanged existing implementation')
+    require(files['controller.py'][0] == (BASE / 'scripts/rockos-management').read_bytes(),
+            'Controller differs from current source')
+    require(re.fullmatch(rb'ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?\n?',
+                         files['authorized_keys'][0]), 'Expected one plain public Ed25519 key')
+    require(json.loads(files['runtime.json'][0]) ==
+            {'schema_version': 1, 'environment': 'native', 'interface': 'eth0'},
+            'Expected native eth0 management configuration')
+    # The manifest is also retained in RAM for exact payload identity/provenance.
+    files['manifest.json'] = (manifest_bytes, stat.S_IFREG | 0o600)
+    return files, hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def ram_seed(files):
+    """Common native/VM RAM layout; executable mount is exclusively runtime-owned."""
+    seed = {'rockos-management/' + name: item for name, item in files.items()}
+    seed['systemd/system/rockos-management.service'] = files['units/rockos-management.service']
+    seed['systemd/system/rockos-kiosk-prepare.service.d/management.conf'] = (
+        PREPARE_DROPIN, stat.S_IFREG | 0o644)
+    return seed
+
+
+def management_initrd(data, manifest, files):
+    records = SHARED['unpack_initrd'](data)
+    members = {name: (body, mode) for name, body, mode, _ in records}
+    require('init' in members and 'root-uuid' in members, 'Missing init identity')
+    init = members['init'][0]
+    require(hashlib.sha256(init).hexdigest() == manifest['init_sha256']
+            and init == (BASE / 'config/sd/init').read_bytes(), 'Unsupported source init')
+    require(members['root-uuid'][0].decode().strip() == manifest['root_uuid'], 'Root UUID mismatch')
+    require(not any(name.startswith(('management', 'qualification')) for name in members),
+            'Source must not already contain management or diagnostics')
+    anchor = b'mount --move /proc /newroot/proc || fail proc-move\n'
+    require(init.count(anchor) == 1 and
+            b'mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail run-mount\n' in init,
+            'Unsupported init staging or RAM policy')
+    stage = b'''# Connected-development management only; all staging stays in RAM.
+/bin/busybox cp -a /management-seed/. /run/ || fail management-stage
+/bin/busybox chmod 0700 /run/rockos-management || fail management-mode
+'''
+    changed = init.replace(anchor, stage + anchor)
+    entries = {}
+    for name, item in ram_seed(files).items():
+        target = 'management-seed/' + name
+        for parent in reversed(PurePosixPath(target).parents):
+            if str(parent) != '.':
+                entries.setdefault(str(parent), (b'', stat.S_IFDIR | (0o700 if str(parent).startswith('management-seed/rockos-management') else 0o755)))
+        entries[target] = item
+    result = [SHARED['CPIO_ENTRY'](name, changed, mode, len(records) + 1) if name == 'init' else raw
+              for name, _body, mode, raw in records]
+    entries['TRAILER!!!'] = (b'', stat.S_IFREG | 0o644)
+    result.extend(SHARED['CPIO_ENTRY'](name, body, mode, index)
+                  for index, (name, (body, mode)) in enumerate(entries.items(), len(records) + 2))
+    archive = b''.join(result)
+    require(len(archive) <= 32 * SHARED['MIB'], 'Derived initramfs exceeds parsing bound')
+    return gzip.compress(archive, mtime=0), {
+        'original_init_sha256': hashlib.sha256(init).hexdigest(),
+        'management_init_sha256': hashlib.sha256(changed).hexdigest(),
+        'controller_sha256': hashlib.sha256(files['controller.py'][0]).hexdigest(),
+        'observer_sha256': hashlib.sha256(files['observer.py'][0]).hexdigest()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path)
+    parser.add_argument('--sha256', required=True)
+    parser.add_argument('--management-dir', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    args.public_psbt = False
+    files, payload_hash = payload(args.management_dir)
+
+    def transform(data, manifest, _public_psbt):
+        return management_initrd(data, manifest, files)
+
+    def report_transform(report, source):
+        report['qualification'] = 'CONNECTED DEVELOPMENT ONLY; unflashed Ethernet management image'
+        report['mode'] = 'ethernet-management'
+        report['management_payload_manifest_sha256'] = payload_hash
+        report['management_inputs'] = report.pop('diagnostic_inputs')
+        report['runtime_profile'] = source['runtime_profile']
+        report['init_sha256'] = report['management_inputs']['management_init_sha256']
+        report['limitations'] = LIMITATIONS
+        report.pop('observer')
+        report.pop('public_psbt')
+        return report
+
+    SHARED['assemble'](args, initrd_transform=transform, report_transform=report_transform)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Exception, KeyboardInterrupt):
+        print('build-sd-management: refused or construction failed; no image published', file=sys.stderr)
+        sys.exit(1)
