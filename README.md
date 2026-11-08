@@ -128,7 +128,8 @@ The [final broad driver trim](docs/vendor-runtime-smoke.md#final-focused-driver-
 adds `config/kernel-trim3.config` after both earlier fragments. It removes unused
 RDMA/remote-NVMe, discrete storage-controller, SoC capture and joystick families;
 USB storage/UAS, local NVMe, UVC, HDMI/input, IIO/ADCs and confinement remain.
-Trim2 remains the accepted rollback until a native trim3 trial passes.
+Trim3 passed the bounded native boot/PSBT/diagnostic trial; trim2 remains rollback.
+Broad driver trimming is complete for now, not production qualification.
 
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
