@@ -34,6 +34,24 @@ disk=${partition%p2}
 mount -t ext4 -o ro,noload "$root_device" /newroot || fail root-mount
 [ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "$root_uuid" ] || fail root-identity
 [ -x /newroot/sbin/init ] || fail root-init
+# SD-only cosmetic files live in RAM; no splash error weakens root validation.
+# Publish the preparation drop-in last, after its renderer, image and unit exist.
+if ! (
+    /bin/busybox mkdir -p /run/rockos-splash &&
+    /bin/busybox chmod 0700 /run/rockos-splash &&
+    /bin/busybox cp /splash/renderer.py /run/rockos-splash/renderer.py &&
+    /bin/busybox cp /splash/logo.ppm /run/rockos-splash/logo.ppm &&
+    /bin/busybox chmod 0600 /run/rockos-splash/renderer.py /run/rockos-splash/logo.ppm &&
+    /bin/busybox mkdir -p /run/systemd/system/rockos-kiosk-prepare.service.d &&
+    /bin/busybox cp /splash/rockos-splash.service /run/systemd/system/rockos-splash.service &&
+    /bin/busybox chmod 0644 /run/systemd/system/rockos-splash.service &&
+    /bin/busybox cp /splash/prepare.conf /run/systemd/system/rockos-kiosk-prepare.service.d/splash.conf &&
+    /bin/busybox chmod 0644 /run/systemd/system/rockos-kiosk-prepare.service.d/splash.conf
+); then
+    echo "RockOS splash staging failed; continuing without cosmetic splash."
+    /bin/busybox rm -f /run/systemd/system/rockos-kiosk-prepare.service.d/splash.conf /run/systemd/system/rockos-splash.service
+    /bin/busybox rm -rf /run/rockos-splash
+fi
 mount --move /proc /newroot/proc || fail proc-move
 mount --move /sys /newroot/sys || fail sys-move
 mount --move /run /newroot/run || fail run-move

@@ -23,6 +23,12 @@ BOOT_OFFSET = 16 * MIB
 BOOT_SIZE = 128 * MIB
 ROOT_OFFSET = BOOT_OFFSET + BOOT_SIZE
 ROOT_SIZE = 2048 * MIB
+SPLASH_FILES = (
+    ('scripts/rockos-splash', 'renderer.py', 0o600),
+    ('config/splash/logo.ppm', 'logo.ppm', 0o600),
+    ('config/splash/rockos-splash.service', 'rockos-splash.service', 0o644),
+    ('config/splash/prepare.conf', 'prepare.conf', 0o644),
+)
 
 
 def require(value, message):
@@ -67,6 +73,9 @@ def initramfs(inputs, captured, root_uuid, kernel_release):
                    'kernel/drivers/hid/usbhid/usbhid.ko').read_bytes())
     add('etc/modprobe.d/rockos-waveshare-touch.conf',
         (BASE / 'config/standalone/etc/modprobe.d/rockos-waveshare-touch.conf').read_bytes())
+    add('splash', mode=stat.S_IFDIR | 0o700)
+    for source, name, mode in SPLASH_FILES:
+        add('splash/' + name, (BASE / source).read_bytes(), stat.S_IFREG | mode)
     add('TRAILER!!!')
     return gzip.compress(b''.join(records), mtime=0)
 
@@ -75,7 +84,7 @@ def boot_script(root_uuid):
     # The vendor distro boot command supplies devtype/devnum. Only that SD is used.
     text = f'''echo "RockOS DEVELOPMENT: public vectors only; unqualified SD image"
 if test "${{devtype}}" = "mmc"; then
-    setenv bootargs "root=UUID={root_uuid} ro rootwait console=ttyFIQ0,1500000 console=tty1 earlycon=uart8250,mmio32,0xfe660000 pci=nomsi net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all module_blacklist=dwav_usb_mt fsck.mode=skip panic=0"
+    setenv bootargs "root=UUID={root_uuid} ro rootwait console=ttyFIQ0,1500000 console=tty1 earlycon=uart8250,mmio32,0xfe660000 logo.nologo=1 pci=nomsi net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all module_blacklist=dwav_usb_mt fsck.mode=skip panic=0"
     if load mmc ${{devnum}}:1 ${{kernel_addr_r}} /Image; then
         if load mmc ${{devnum}}:1 ${{fdt_addr_r}} /rk3566-odroid-m1s.dtb; then
             if load mmc ${{devnum}}:1 ${{ramdisk_addr_r}} /initrd.img; then
@@ -208,6 +217,8 @@ def assemble(args):
                                  {'offset': ROOT_OFFSET, 'bytes': ROOT_SIZE, 'fstype': 'ext4'}],
                   'boot_files_sha256': {p.name: digest(p) for p in boot.iterdir()},
                   'builder_sha256': digest(Path(__file__)), 'init_sha256': digest(BASE / 'config/sd/init'),
+                  'splash_inputs_sha256': {source: digest(BASE / source)
+                                          for source, _name, _mode in SPLASH_FILES},
                   'limitations': ['Captured vendor firmware is not source-reproduced or redistribution-qualified',
                                   'Pre-script vendor firmware fallback is not constrained by this image',
                                   'No native SD boot, successful standalone UI/lifecycle, offline or power-loss qualification',

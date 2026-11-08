@@ -131,6 +131,18 @@ USB storage/UAS, local NVMe, UVC, HDMI/input, IIO/ADCs and confinement remain.
 Trim3 passed the bounded native boot/PSBT/diagnostic trial; trim2 remains rollback.
 Broad driver trimming is complete for now, not production qualification.
 
+Prototype SD builds now include a Linux-stage EntropyLab splash
+(`scripts/rockos-splash`, `config/splash/`), staged only in RAM by the initramfs.
+The existing logo is centered on black at 1024×600. The renderer accepts
+validated RGB565/BGR565 or byte-aligned 32-bit true-color framebuffers; unavailable
+or unsupported displays retain the console instead. Preparation stops the splash
+and restores its VT before seatd/Cage starts. A 30-second runtime deadline and
+bounded stop recovery prevent an indefinitely owned display. No application,
+kernel, DTB or vendor-bootloader changes are required.
+`logo.nologo=1` removes Linux penguins while retaining both boot consoles;
+the earlier Hardkernel logo is unchanged. Physical HDMI appearance and handoff
+still require a native trial. Boot-time optimization is deferred to the next version.
+
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
 the old MBR, boot filesystem and eMMC root UUID are not copied. The initramfs

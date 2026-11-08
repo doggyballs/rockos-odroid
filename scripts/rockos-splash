@@ -1,0 +1,288 @@
+#!/usr/bin/python3
+"""SD-only fixed framebuffer splash; no application or persistent state access."""
+
+import ctypes
+import fcntl
+import mmap
+import os
+import signal
+import stat
+import sys
+
+
+DIRECTORY = "/run/rockos-splash"
+WIDTH, HEIGHT = 1024, 600
+HEADER = b"P6\n1024 600\n255\n"
+MARKER = b"rockos-splash:tty1:KD_TEXT\n"
+FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO = 0x4600, 0x4602
+KDGETMODE, KDSETMODE = 0x4B3B, 0x4B3A
+KD_TEXT, KD_GRAPHICS = 0, 1
+ERROR = "RockOS splash failed; continuing without branding.\n"
+
+
+class Bitfield(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("offset", "length", "msb_right")]
+
+
+class VariableInfo(ctypes.Structure):
+    _fields_ = (
+        [(name, ctypes.c_uint32) for name in (
+            "xres", "yres", "xres_virtual", "yres_virtual", "xoffset", "yoffset",
+            "bits_per_pixel", "grayscale")]
+        + [(name, Bitfield) for name in ("red", "green", "blue", "transp")]
+        + [(name, ctypes.c_uint32) for name in (
+            "nonstd", "activate", "height", "width", "accel_flags", "pixclock",
+            "left_margin", "right_margin", "upper_margin", "lower_margin",
+            "hsync_len", "vsync_len", "sync", "vmode", "rotate", "colorspace")]
+        + [("reserved", ctypes.c_uint32 * 4)]
+    )
+
+
+class FixedInfo(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_char * 16), ("smem_start", ctypes.c_ulong),
+        ("smem_len", ctypes.c_uint32), ("type", ctypes.c_uint32),
+        ("type_aux", ctypes.c_uint32), ("visual", ctypes.c_uint32),
+        ("xpanstep", ctypes.c_uint16), ("ypanstep", ctypes.c_uint16),
+        ("ywrapstep", ctypes.c_uint16), ("line_length", ctypes.c_uint32),
+        ("mmio_start", ctypes.c_ulong), ("mmio_len", ctypes.c_uint32),
+        ("accel", ctypes.c_uint32), ("capabilities", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16 * 2),
+    ]
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("unsupported splash state")
+
+
+def owned_file(fd, mode):
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == 0
+            and stat.S_IMODE(info.st_mode) == mode and info.st_nlink == 1)
+
+
+def open_directory():
+    fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == 0 and info.st_gid == 0
+                and stat.S_IMODE(info.st_mode) == 0o700)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def open_device(path, major, minor):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) == major
+                and os.minor(info.st_rdev) == minor)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def query(fd, command, layout):
+    data = bytearray(ctypes.sizeof(layout))
+    fcntl.ioctl(fd, command, data, True)
+    return layout.from_buffer_copy(data)
+
+
+def mode(tty):
+    return query(tty, KDGETMODE, ctypes.c_int).value
+
+
+def restore(directory, tty=None):
+    try:
+        fd = os.open("vt-owned", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=directory)
+    except FileNotFoundError:
+        return
+    try:
+        owned_file(fd, 0o600)
+        require(os.read(fd, len(MARKER) + 1) == MARKER)
+    finally:
+        os.close(fd)
+    opened = tty is None
+    if opened:
+        tty = open_device("/dev/tty1", 4, 1)
+    try:
+        current = mode(tty)
+        require(current in (KD_TEXT, KD_GRAPHICS))
+        if current == KD_GRAPHICS:
+            fcntl.ioctl(tty, KDSETMODE, KD_TEXT)
+        os.unlink("vt-owned", dir_fd=directory)
+    finally:
+        if opened:
+            os.close(tty)
+
+
+def read_logo(directory):
+    fd = os.open("logo.ppm", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022
+                and info.st_size == len(HEADER) + WIDTH * HEIGHT * 3)
+        require(source.read(len(HEADER)) == HEADER)
+        pixels = source.read(WIDTH * HEIGHT * 3 + 1)
+        require(len(pixels) == WIDTH * HEIGHT * 3)
+        return pixels
+
+
+def framebuffer_layout(fb):
+    fixed = query(fb, FBIOGET_FSCREENINFO, FixedInfo)
+    var = query(fb, FBIOGET_VSCREENINFO, VariableInfo)
+    require(sys.byteorder == "little" and fixed.type == 0 and fixed.visual == 2)
+    require(var.xres == WIDTH and var.yres == HEIGHT and not var.grayscale
+            and not var.nonstd and not var.rotate and not var.vmode & 256)
+    require(var.bits_per_pixel in (16, 32))
+    fields = (var.red, var.green, var.blue, var.transp)
+    require(all(not field.msb_right for field in fields))
+    if var.bits_per_pixel == 16:
+        require((var.red.length, var.green.length, var.blue.length) == (5, 6, 5)
+                and var.green.offset == 5
+                and (var.red.offset, var.blue.offset) in ((11, 0), (0, 11))
+                and var.transp.length == 0)
+    else:
+        require(all(field.length == 8 and field.offset in (0, 8, 16, 24)
+                    for field in fields[:3]))
+        require(var.transp.length == 0 or
+                (var.transp.length == 8 and var.transp.offset in (0, 8, 16, 24)))
+        offsets = [field.offset for field in fields if field.length]
+        require(len(offsets) == len(set(offsets)))
+    size = var.bits_per_pixel // 8
+    require(WIDTH <= var.xres_virtual <= 8192 and HEIGHT <= var.yres_virtual <= 8192)
+    require(var.xoffset + WIDTH <= var.xres_virtual
+            and var.yoffset + HEIGHT <= var.yres_virtual)
+    require(var.xres_virtual * size <= fixed.line_length <= 32768)
+    require(fixed.line_length * var.yres_virtual <= fixed.smem_len <= 128 * 1024 * 1024)
+    start = var.yoffset * fixed.line_length + var.xoffset * size
+    length = start + (HEIGHT - 1) * fixed.line_length + WIDTH * size
+    require(length <= fixed.smem_len)
+    return var, size, fixed.line_length, start, length
+
+
+def paint(surface, pixels, var, size, stride, start):
+    row = bytearray(WIDTH * size)
+    alpha = ((1 << var.transp.length) - 1) << var.transp.offset if var.transp.length else 0
+    shifts = (8 - var.red.length, 8 - var.green.length, 8 - var.blue.length)
+    for y in range(HEIGHT):
+        source = y * WIDTH * 3
+        if size == 4:
+            # Byte-aligned channels can be copied in C rather than converting
+            # every pixel in Python while holding the startup display.
+            for channel, field in enumerate((var.red, var.green, var.blue)):
+                row[field.offset // 8::4] = pixels[source + channel:source + WIDTH * 3:3]
+            if var.transp.length:
+                row[var.transp.offset // 8::4] = b"\xff" * WIDTH
+        else:
+            for x in range(WIDTH):
+                offset = source + x * 3
+                value = (alpha | ((pixels[offset] >> shifts[0]) << var.red.offset)
+                         | ((pixels[offset + 1] >> shifts[1]) << var.green.offset)
+                         | ((pixels[offset + 2] >> shifts[2]) << var.blue.offset))
+                row[x * size:(x + 1) * size] = value.to_bytes(size, "little")
+        offset = start + y * stride
+        surface[offset:offset + len(row)] = row
+
+
+class Stopped(Exception):
+    pass
+
+
+def stop(signum, frame):
+    if signum == signal.SIGALRM:
+        raise TimeoutError("splash deadline")
+    raise Stopped()
+
+
+def render(directory):
+    pixels = read_logo(directory)
+    tty = open_device("/dev/tty1", 4, 1)
+    try:
+        require(mode(tty) == KD_TEXT)
+        fb = open_device("/dev/fb0", 29, 0)
+        try:
+            var, size, stride, start, length = framebuffer_layout(fb)
+            with mmap.mmap(fb, length, flags=mmap.MAP_SHARED,
+                           prot=mmap.PROT_READ | mmap.PROT_WRITE) as surface:
+                # Publish complete recovery state before changing the VT. Signals
+                # are blocked across publication so finally always owns its marker.
+                blocked = {signal.SIGTERM, signal.SIGINT, signal.SIGALRM}
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+                claimed = False
+                try:
+                    require(mode(tty) == KD_TEXT)
+                    marker = os.open("vt-owned", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                                     dir_fd=directory)
+                    try:
+                        require(os.write(marker, MARKER) == len(MARKER))
+                        claimed = True
+                    finally:
+                        os.close(marker)
+                    fcntl.ioctl(tty, KDSETMODE, KD_GRAPHICS)
+                    # A pending stop here still passes through ownership cleanup.
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    paint(surface, pixels, var, size, stride, start)
+                    while True:
+                        signal.pause()
+                finally:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+                    if claimed:
+                        restore(directory, tty)
+        finally:
+            os.close(fb)
+    finally:
+        os.close(tty)
+
+
+def main():
+    directory = lock = None
+    try:
+        require(os.geteuid() == 0 and os.getegid() == 0
+                and sys.argv[1:] in ([], ["--restore"]))
+        os.umask(0o077)
+        recovering = sys.argv[1:] == ["--restore"]
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
+            signal.signal(sig, stop)
+        signal.alarm(30)
+        try:
+            directory = open_directory()
+        except FileNotFoundError:
+            if recovering:
+                return 0
+            raise
+        lock = os.open("vt-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       0o600, dir_fd=directory)
+        owned_file(lock, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if recovering:
+            restore(directory)
+        else:
+            render(directory)
+        return 0
+    except Stopped:
+        if recovering:
+            sys.stderr.write(ERROR)
+            return 1
+        return 0
+    except Exception:
+        sys.stderr.write(ERROR)
+        return 1
+    finally:
+        signal.alarm(0)
+        if lock is not None:
+            os.close(lock)
+        if directory is not None:
+            os.close(directory)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
