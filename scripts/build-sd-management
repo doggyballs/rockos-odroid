@@ -106,6 +106,13 @@ def management_initrd(data, manifest, files):
 /bin/busybox chmod 0700 /run/rockos-management || fail management-mode
 '''
     changed = init.replace(anchor, stage + anchor)
+    # Keep the selected image's branding pixels/renderer, but install the current
+    # service policy so older base images cannot reintroduce stop-order cycles.
+    replacements = {'init': changed}
+    for name in ('rockos-splash.service', 'prepare.conf'):
+        target = 'splash/' + name
+        require(target in members, 'Missing source splash policy')
+        replacements[target] = (BASE / 'config/splash' / name).read_bytes()
     entries = {}
     for name, item in ram_seed(files).items():
         target = 'management-seed/' + name
@@ -113,8 +120,9 @@ def management_initrd(data, manifest, files):
             if str(parent) != '.':
                 entries.setdefault(str(parent), (b'', stat.S_IFDIR | (0o700 if str(parent).startswith('management-seed/rockos-management') else 0o755)))
         entries[target] = item
-    result = [SHARED['CPIO_ENTRY'](name, changed, mode, len(records) + 1) if name == 'init' else raw
-              for name, _body, mode, raw in records]
+    result = [SHARED['CPIO_ENTRY'](name, replacements[name], mode, index)
+              if name in replacements else raw
+              for index, (name, _body, mode, raw) in enumerate(records, 1)]
     entries['TRAILER!!!'] = (b'', stat.S_IFREG | 0o644)
     result.extend(SHARED['CPIO_ENTRY'](name, body, mode, index)
                   for index, (name, (body, mode)) in enumerate(entries.items(), len(records) + 2))
@@ -124,7 +132,9 @@ def management_initrd(data, manifest, files):
         'original_init_sha256': hashlib.sha256(init).hexdigest(),
         'management_init_sha256': hashlib.sha256(changed).hexdigest(),
         'controller_sha256': hashlib.sha256(files['controller.py'][0]).hexdigest(),
-        'observer_sha256': hashlib.sha256(files['observer.py'][0]).hexdigest()}
+        'observer_sha256': hashlib.sha256(files['observer.py'][0]).hexdigest(),
+        'splash_policy_sha256': {name: hashlib.sha256(body).hexdigest()
+                                for name, body in replacements.items() if name != 'init'}}
 
 
 def main():

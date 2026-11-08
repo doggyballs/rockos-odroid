@@ -1322,3 +1322,73 @@ management namespace isolated and root links down. This is service-state
 evidence, not independently observed HDMI readiness. Native forced-crash,
 reboot/power-loss persistence, secure RAM erasure and whole-device offline
 qualification remain open; this run used connected-development management.
+
+Operator confirmed EntropyLab returned on-screen after that restart, then
+authorized continued automated checks without per-step confirmation.
+Native forced `crash` returned refusal/unavailable after16.20s, not PASS.
+Subsequent status showed prepare=failed, seat=inactive, session=failed while
+management isolation/root-links-down remained true. Explicit restart recovered
+all three units. Post-recovery qualification passed all35 existing checks,
+48 samples,48881ms total and272289792-byte sampled session-memory maximum.
+The final restart succeeded in5.22s and restored all three active service states.
+No additional physical screen observation is claimed for this final restart.
+
+Crash acceptance remains failed/open. The current observer checks stopped state
+and removed paths, not successful preparation-unit Result; its35-check PASS does
+not waive this failure. The fixed SSH command interface exposes no journal or
+unit Result metadata. Local investigation is checking the native splash drop-in,
+which the management VM fixture omitted, before selecting a correction. No
+deadline was increased and no board policy changed during these checks.
+
+#### Splash shutdown ordering correction — 2026-11-08
+
+Reproduced the native failure locally by staging the shipped splash renderer,
+asset, unit and preparation drop-in in the real management SSH VM fixture.
+Before correction, preparation repeatedly changed from deactivating to
+`Result=timeout`, `ExecMainStatus=0`, `ActiveState=failed`; the forced-crash
+sequence failed. Evidence: `artifacts/management-stop-order-before-20261108/`.
+This exposes a coverage gap in the earlier headless management fixture, which
+omitted the native splash integration.
+
+Cause: preparation's synchronous `ExecStopPost=systemctl stop rockos-splash.service`
+waited on a unit ordered Before preparation. Shutdown reverses that ordering,
+so the stop job waited for the very preparation stop hook awaiting its completion.
+Removed only the reciprocal Before/After relationship. Wants still starts the
+cosmetic splash, and synchronous ExecStartPost still releases/restores it before
+the seat/compositor starts. Synchronous failure cleanup remains; no timeout was
+raised, no asynchronous stop introduced, and no renderer or application changed.
+
+`build-sd-management` now installs current splash unit/drop-in policy even when
+deriving from an older verified normal image, records their hashes, and retains
+the original renderer/pixels. The permanent management VM runner stages actual
+packaged splash files and independently rejects any non-success preparation
+Result; stopped state/path removal alone no longer hides this failure in that
+runner. Headless VM splash-device unavailability remains cosmetic, not physical
+framebuffer/display evidence.
+
+Corrected image `/dev/shm/rockos-m1s-management-stopfix-20261108.img`,
+SHA-256 `33f72fe6655c82b8cfc25f78fb99f8acb915d895097965f14fd4fef597412644`,
+passed construction/filesystem verification. Recorded immutable root/firmware
+region hashes, non-initramfs boot-file hashes and management payload identity
+match the deployed image. The new actual SSH VM run passed all34 lifecycle/
+transport checks and35 unchanged observer checks, including forced crash and
+restart, with preparation Result continuously required to remain successful:
+`artifacts/management-stop-order-fixed-20261108/verdict.json`.
+
+The board remains on the earlier image, recovered with all kiosk units active.
+No live policy patch or remote update was attempted: the bounded SSH API
+intentionally has no arbitrary shell/upload/update command. Applying this fix
+requires the operator to power off and return the removable SD to the reader,
+followed by fresh target identification, guarded flash/readback and native
+verification. Native crash acceptance remains open until that corrected boot.
+
+Corrected durable archive and manifest are
+`artifacts/rockos-m1s-management-stopfix-20261108.img.xz` and `.img.json`.
+XZ integrity and decompression to the corrected SHA-256 passed; the durable
+copy was synced and compared byte-for-byte. Host space was insufficient to
+retain both management archives, so the superseded archive with the reproduced
+shutdown defect was retired; its manifest and evidence remain. Accepted normal
+prototype-splash/trim3 rollback archives remain untouched. Final read-only native
+status still reported all three kiosk units active, isolated management and
+root links down. No card-reader identity or flash preflight is claimed while
+the SD remains in the running board.

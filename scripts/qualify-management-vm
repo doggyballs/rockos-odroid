@@ -31,6 +31,7 @@ WATCHDOG = r'''import os
 import json
 from pathlib import Path
 import time
+import subprocess
 
 def check(ok):
     if not ok:
@@ -58,6 +59,12 @@ try:
                   and {'nosuid', 'nodev'}.issubset(row[5].split(',')) and row[row.index('-') + 1] == 'tmpfs'
                   for row in private_mounts))
         check(not any(row[4] == '/run/rockos-management/exec' for row in mounts))
+        # Inactive/failed states alone do not prove clean teardown: a stop hook
+        # can time out after deleting paths. Reject that failure independently.
+        result = subprocess.check_output(
+            ['systemctl', 'show', 'rockos-kiosk-prepare.service', '--property=Result', '--value'],
+            timeout=5).strip()
+        check(result == b'success')
         print('MANAGEMENT VM HEARTBEAT ' + str(tick), flush=True)
         time.sleep(1)
     raise RuntimeError('monitor deadline')
@@ -337,6 +344,16 @@ def main():
                 files['authorized_keys'] = ((' '.join(public[:2]) + '\n').encode(), stat.S_IFREG | 0o600)
                 files['runtime.json'] = (b'{"schema_version":1,"environment":"vm","interface":"eth0"}\n', stat.S_IFREG | 0o600)
                 seed = {'seed/run/' + name: item for name, item in IMAGE.ram_seed(files).items()}
+                native = {name: (body, mode) for name, body, mode, _ in
+                          SHARED['unpack_initrd']((work / 'native-initrd.img').read_bytes())}
+                for name, destination in (
+                        ('renderer.py', 'rockos-splash/renderer.py'),
+                        ('logo.ppm', 'rockos-splash/logo.ppm'),
+                        ('rockos-splash.service', 'systemd/system/rockos-splash.service'),
+                        ('prepare.conf', 'systemd/system/rockos-kiosk-prepare.service.d/splash.conf')):
+                    body, mode = native['splash/' + name]
+                    require(stat.S_ISREG(mode), 'Expected regular packaged splash input')
+                    seed['seed/run/' + destination] = (body, mode)
                 initrd_data = VM.archive(builder, modules, busybox, observer, manifest['root_uuid'],
                                          'management', guest=WATCHDOG, extra_seed=seed)
                 initrd = work / 'vm.cpio.gz'

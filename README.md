@@ -224,10 +224,19 @@ scripts/qualify-management-vm \
   --image /dev/shm/management.img --sha256 "$MANAGEMENT_SHA256" \
   --output-dir artifacts/management-vm
 ```
+The derivative installs the current splash service/drop-in policy while retaining
+the source image's renderer and branded pixels. Splash startup is wanted but has
+no Before/After relationship with preparation: synchronous handoff/cleanup stops
+must not wait on reverse shutdown ordering. The handoff still completes before
+seatd/Cage starts; failures are not hidden with asynchronous stops or longer
+timeouts.
+
 
 The VM runner uses real SSH, pins the host key from its trusted serial pipe,
 checks authentication/command denials and kiosk lifecycle operations, and invokes
-the unchanged confinement observer. It uses a Debian VM kernel and headless
+the unchanged confinement observer. It also stages the actual packaged splash
+files and rejects a failed preparation-unit Result independently of the
+observer's stopped-state/path checks. It uses a Debian VM kernel and headless
 display overrides; it cannot accept native HDMI/touch, power loss, secure RAM
 erasure or production offline behavior. Keep the accepted normal SD image as
 rollback and leave eMMC untouched. See the

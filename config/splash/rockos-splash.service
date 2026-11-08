@@ -1,7 +1,6 @@
 [Unit]
 Description=RockOS SD boot branding
 After=local-fs.target systemd-udev-trigger.service
-Before=rockos-kiosk-prepare.service
 
 [Service]
 Type=simple
