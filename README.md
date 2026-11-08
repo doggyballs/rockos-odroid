@@ -124,6 +124,11 @@ and build recipe are recorded under
 The [second-pass driver reduction](docs/vendor-runtime-smoke.md#second-targeted-kernel-reduction-p44-k02--2026-11-07)
 layers `config/kernel-trim2.config` after the first fragment and uses its own
 release/module bundle; the accepted first-pass image remains rollback.
+The [final broad driver trim](docs/vendor-runtime-smoke.md#final-focused-driver-trim-p44-k03--2026-11-08)
+adds `config/kernel-trim3.config` after both earlier fragments. It removes unused
+RDMA/remote-NVMe, discrete storage-controller, SoC capture and joystick families;
+USB storage/UAS, local NVMe, UVC, HDMI/input, IIO/ADCs and confinement remain.
+Trim2 remains the accepted rollback until a native trim3 trial passes.
 
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
