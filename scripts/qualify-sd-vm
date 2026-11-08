@@ -32,6 +32,8 @@ TIMEOUT = 1200
 OVERRIDES = [
     'QEMU virt ARM64 / Debian 6.12.113 kernel replaces vendor boot firmware/kernel/DTB',
     'RAM initramfs selects virtio vda2 instead of physical SD/card-type guard; retains UUID and ro,noload checks',
+    'Startup uptime markers use equivalent synthetic VM init boundaries, not native timing evidence',
+    '/proc uptime and monotonic timestamps are checked within separate clock domains; no guest suspend',
     'Installed rockos-kiosk prepare executes unchanged except display() returns /dev/null (no Rockchip DRM)',
     'Session ExecStart uses Cage with installed payload launcher _browser, bypassing HDMI-only output selection',
     'Session WLR_BACKENDS=headless and WLR_HEADLESS_OUTPUTS=1; all other packaged session policy retained',
@@ -419,6 +421,7 @@ def archive(builder, modules, busybox, observer, root_uuid, phase, public_psbt=N
         name = 'modules/' + str(index) + '.ko'
         add(name, body)
         commands.append('insmod /' + name + ' || fail module-' + str(index))
+    add('seed/run/rockos-qualification', mode=stat.S_IFDIR | 0o700)
     add('seed/run/rockos-qualification/observe.py', observer.read_bytes())
     add('seed/run/rockos-qualification/vm.py', GUEST.encode())
     add('seed/run/rockos-qualification/prepare.py', PREPARE.encode())
@@ -450,6 +453,7 @@ exec </dev/console >/dev/console 2>&1
 mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc-mount
 mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys-mount
 mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail run-mount
+read -r qualification_run_mounted_seconds qualification_idle_seconds 2>/dev/null < /proc/uptime || qualification_run_mounted_seconds=
 ''' + '\n'.join(commands) + '''
 attempt=0
 while [ ! -b /dev/vda2 ]; do
@@ -460,7 +464,9 @@ done
 mount -t ext4 -o ro,noload /dev/vda2 /newroot || fail root-mount
 [ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "''' + root_uuid + '''" ] || fail root-identity
 [ "$(cat /newroot/etc/rockos/profile)" = standalone-development ] || fail root-profile
+read -r qualification_root_ready_seconds qualification_idle_seconds 2>/dev/null < /proc/uptime || qualification_root_ready_seconds=
 cp -a /seed/run/. /run/ || fail ram-stage
+(umask 077; printf 'initrd_run_mounted_seconds=%s\\ninitrd_root_ready_seconds=%s\\n' "$qualification_run_mounted_seconds" "$qualification_root_ready_seconds" > /run/rockos-qualification/startup-uptime) || fail qualification-startup
 mount --move /proc /newroot/proc || fail proc-move
 mount --move /sys /newroot/sys || fail sys-move
 mount --move /run /newroot/run || fail run-move
@@ -476,18 +482,55 @@ fail switch-root
     return gzip.compress(b''.join(records), mtime=0)
 
 
+STARTUP_UPTIME = (
+    'startup_initrd_run_mounted_uptime_milliseconds',
+    'startup_initrd_root_ready_uptime_milliseconds',
+    'observer_start_uptime_milliseconds',
+    'startup_summary_uptime_milliseconds')
+STARTUP_MONOTONIC = (
+    'startup_systemd_userspace_monotonic_milliseconds',
+    'startup_prepare_start_monotonic_milliseconds',
+    'startup_prepare_exit_monotonic_milliseconds',
+    'startup_seat_start_monotonic_milliseconds',
+    'startup_session_start_monotonic_milliseconds',
+    'startup_observer_start_monotonic_milliseconds',
+    'startup_browser_observed_monotonic_milliseconds')
+
+
 PROTOCOL = re.compile(
     r'(?:QUALIFICATION (?:BEGIN environment=vm duration_seconds=30|'
     r'HASH html_sha256=bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d|'
     r'CHECK [a-zA-Z0-9_-]+ (?:PASS|FAIL)|(?:METRIC|LIMIT) [a-zA-Z0-9_-]+=[0-9]+(?:\.[0-9]+)?|'
-    r'NOTE (?:process_presence_is_not_ui_ready_latency|no_secure_ram_erasure_or_production_offline_certification)|'
+    r'UNAVAILABLE (?:' + '|'.join(STARTUP_UPTIME + STARTUP_MONOTONIC) + r')='
+    r'(?:not_observed|services_not_observed|marker_unreadable|marker_untrusted|marker_invalid|'
+    r'marker_not_tmpfs|systemd_query_failed|property_unavailable|uptime_unavailable)|'
+    r'NOTE (?:process_presence_is_not_ui_ready_latency|no_secure_ram_erasure_or_production_offline_certification|'
+    r'startup_uptime_and_monotonic_are_distinct_clocks_no_suspend|'
+    r'startup_service_main_start_is_not_compositor_readiness|'
+    r'startup_is_not_power_on_or_ui_ready_latency|vm_initrd_boundaries_are_synthetic_not_native_timing)|'
     r'PASS|FAIL|END)|VM (?:CHECK [a-z0-9-]+ (?:PASS|FAIL)|PASS|FAIL|END|'
     r'CANARY FAIL index=[0-9]+ errno=[0-9]+|'
     r'STATUS preparation_result=(?:success|exit-code|signal|timeout|resources|protocol)|'
     r'PREPARE FAIL (?:installation|mount-policy|persistence-policy|network-policy|account-policy|'
     r'application-integrity|display|session-preparation)|'
     r'INIT FAIL (?:module-[0-9]+|(?:dev|proc|sys|run|root)-mount|root-device|root-identity|'
-    r'root-profile|ram-stage|(?:proc|sys|run|dev)-move|switch-root)))')
+    r'root-profile|ram-stage|qualification-startup|(?:proc|sys|run|dev)-move|switch-root)))')
+
+
+def startup_checks(measurements):
+    names = STARTUP_UPTIME + STARTUP_MONOTONIC
+    available = all(measurements.get(name + '_available') == 1 for name in names)
+    numeric = all(isinstance(measurements.get(name), (int, float)) and measurements[name] > 0
+                  for name in names)
+    # Millisecond/centisecond resolution permits equal adjacent samples. Never
+    # compare /proc uptime to systemd/Python monotonic or invent a missing value.
+    def ordered(domain):
+        return available and numeric and all(measurements[left] <= measurements[right]
+                                             for left, right in zip(domain, domain[1:]))
+
+    return {'timestamps_available': available, 'timestamps_positive_numeric': numeric,
+            'uptime_ordered': ordered(STARTUP_UPTIME),
+            'monotonic_ordered': ordered(STARTUP_MONOTONIC)}
 
 
 def run_vm(qemu, libraries, kernel, initrd, image_fd, output, phase, public_psbt=False):
@@ -580,8 +623,6 @@ def run_vm(qemu, libraries, kernel, initrd, image_fd, output, phase, public_psbt
                          'QUALIFICATION CHECK root_read_only PASS',
                          'QUALIFICATION CHECK root_write_denied PASS',
                          'QUALIFICATION CHECK volatile_tmpfs PASS'})
-    passed = (not timed_out and process.returncode == 0 and required.issubset(lines)
-              and not any(line.endswith('FAIL') for line in lines))
     measurements = {}
     limits = {}
     for line in lines:
@@ -590,11 +631,15 @@ def run_vm(qemu, libraries, kernel, initrd, image_fd, output, phase, public_psbt
             name, number = value.split('=', 1)
             target = measurements if prefix.endswith('METRIC') else limits
             target[name] = float(number) if '.' in number else int(number)
+    timing_checks = startup_checks(measurements)
+    passed = (not timed_out and process.returncode == 0 and required.issubset(lines)
+              and not any(line.endswith('FAIL') for line in lines) and all(timing_checks.values()))
     return {'phase': phase, 'verdict': 'PASS' if passed else 'FAIL',
             'timeout': timed_out, 'qemu_returncode': process.returncode,
             'elapsed_host_seconds': round(time.monotonic() - started, 3),
             'discarded_nonprotocol_lines': discarded, 'records': lines,
             'vm_measurements_not_native': measurements, 'observer_limits': limits,
+            'synthetic_startup_timing_checks': timing_checks,
             'missing_required_records': sorted(required.difference(lines))}
 
 
@@ -669,6 +714,7 @@ def main():
                     'limits': {'guest_timeout_seconds': TIMEOUT, 'guest_memory_mib': 2048,
                                'guest_vcpus': 2, 'observer_duration_seconds': 30},
                     'claims_excluded': ['native hardware/display/touch', 'UI-ready latency',
+                                        'native startup durations', 'firmware/power-on timing',
                                         'native resource acceptance', 'production offline certification',
                                         'secure RAM erasure', 'physical power-loss acceptance'],
                     'inputs': {'observer_sha256': digest(observer), 'runner_sha256': digest(Path(__file__)),

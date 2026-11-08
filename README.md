@@ -218,6 +218,22 @@ It stages an observer in RAM, leaves the application/root/kernel/DTB unchanged,
 and stops the session after 120 seconds or normal End Session. The service has
 an independent 345-second fail-safe. A compact status/resource page is replayed
 after compositor shutdown. Process timing is not visible-app readiness.
+
+Rebuilt diagnostics also show bounded startup milestones: initramfs `/run` mount
+and root-ready `/proc/uptime`, systemd userspace and service-main monotonic
+timestamps, observer/browser-presence monotonic timestamps, and final-summary
+kernel uptime. Missing measurements say `UNAVAILABLE`, never an invented zero.
+The clocks are distinct; do not suspend during the trial. Service-main starts
+are not compositor readiness, and browser presence is not the visible warning.
+No application content, journal or page instrumentation is collected.
+For a startup-only trial, leave the warning visible and let the default
+120-second observer finish. Note approximate power-on-to-warning and, if practical,
+power-on-to-final-summary times on the same stopwatch; photograph the final page.
+No repeated PSBT exercise is needed. The latter external time minus the displayed
+final kernel uptime gives only a rough pre-kernel estimate, including observation
+error; the diagnostic itself does not measure firmware or power-on time.
+See [startup attribution evidence](docs/vendor-runtime-smoke.md#bounded-startup-attribution-p15-boot-time--2026-11-08).
+
 Native display/report, sustained workload and controlled power-loss acceptance
 still require an operator trial. Do not overwrite the working card until that
 trial is coordinated and the target is freshly identified.

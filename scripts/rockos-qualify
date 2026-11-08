@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Bounded public-vector observer; no application content or journal collection."""
+"""Bounded public-vector observer; numeric startup timing, no content/journals."""
 import argparse
 import errno
 import json
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
 import stat
 import subprocess
@@ -22,6 +23,31 @@ FLAGS = ('network_socket_denied', 'host_surfaces_hidden', 'runtime_read_only',
          'no_new_privileges', 'kernel_tunables_write_denied')
 ACTIVE = ('active', 'activating', 'deactivating', 'reloading')
 MEMORY_LIMIT = 900 * 1024 * 1024
+STARTUP_MARKER = '/run/rockos-qualification/startup-uptime'
+INITRD_TIMINGS = (
+    'startup_initrd_run_mounted_uptime_milliseconds',
+    'startup_initrd_root_ready_uptime_milliseconds',
+)
+SYSTEMD_TIMINGS = (
+    (None, (('UserspaceTimestampMonotonic',
+             'startup_systemd_userspace_monotonic_milliseconds'),)),
+    (PREPARE, (('ExecMainStartTimestampMonotonic',
+                'startup_prepare_start_monotonic_milliseconds'),
+               ('ExecMainExitTimestampMonotonic',
+                'startup_prepare_exit_monotonic_milliseconds'))),
+    (SEAT, (('ExecMainStartTimestampMonotonic',
+             'startup_seat_start_monotonic_milliseconds'),)),
+    (SESSION, (('ExecMainStartTimestampMonotonic',
+                'startup_session_start_monotonic_milliseconds'),)),
+)
+TIMING_METRICS = INITRD_TIMINGS + tuple(
+    name for _unit, fields in SYSTEMD_TIMINGS for _property, name in fields
+) + (
+    'startup_observer_start_monotonic_milliseconds',
+    'startup_browser_observed_monotonic_milliseconds',
+    'startup_summary_uptime_milliseconds',
+    'observer_start_uptime_milliseconds',
+)
 
 
 def capped(path, limit=65536):
@@ -71,6 +97,55 @@ def write_canary(directory):
     return path
 
 
+def uptime_milliseconds(value):
+    if not re.fullmatch(r'[0-9]{1,12}\.[0-9]{1,9}', value):
+        raise ValueError('invalid uptime field')
+    seconds, fraction = value.split('.')
+    return int(seconds) * 1000 + int((fraction + '000')[:3])
+
+
+def parse_startup_marker(data):
+    if len(data) > 128:
+        raise ValueError('oversized startup marker')
+    lines = data.decode('ascii').split('\n')
+    if len(lines) != 3 or lines[2] != '':
+        raise ValueError('invalid startup marker lines')
+    values = []
+    for line, key in zip(lines, ('initrd_run_mounted_seconds', 'initrd_root_ready_seconds')):
+        prefix = key + '='
+        if not line.startswith(prefix):
+            raise ValueError('invalid startup marker key')
+        values.append(uptime_milliseconds(line[len(prefix):]))
+    if values[1] < values[0]:
+        raise ValueError('reversed startup marker times')
+    return values
+
+
+def read_startup_marker():
+    # A fixed, root-only tmpfs file; never follow a link or block on a FIFO.
+    directory = os.open(os.path.dirname(STARTUP_MARKER),
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(directory)
+        if (info.st_uid != 0 or info.st_gid != 0 or
+                stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError('untrusted startup directory')
+        descriptor = os.open(os.path.basename(STARTUP_MARKER),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0 or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 128):
+            raise ValueError('untrusted startup file')
+        data = os.read(descriptor, 129)
+    finally:
+        os.close(descriptor)
+    return parse_startup_marker(data)
+
+
 class Observer:
     def __init__(self, args):
         self.args = args
@@ -92,6 +167,12 @@ class Observer:
         self.available_min = None
         self.pressure_start = None
         self.pressure_end = None
+        self.startup_timings = dict.fromkeys(TIMING_METRICS)
+        self.timing_unavailable = dict.fromkeys(TIMING_METRICS, 'not_observed')
+        for _unit, fields in SYSTEMD_TIMINGS:
+            for _property, name in fields:
+                self.timing_unavailable[name] = 'services_not_observed'
+        self.service_timing_read = False
 
     def identify_guest(self):
         # Refuse accidental workstation invocation before any write probe.
@@ -122,6 +203,75 @@ class Observer:
 
     def metric(self, name, value):
         self.emit('QUALIFICATION METRIC ' + name + '=' + str(int(value)))
+
+    def capture_uptime(self, name):
+        if not self.guest_identified:
+            return
+        try:
+            fields = capped('/proc/uptime', 128).split()
+            self.startup_timings[name] = uptime_milliseconds(fields[0] if fields else '')
+        except (OSError, ValueError):
+            self.timing_unavailable[name] = 'uptime_unavailable'
+
+    def capture_initrd_timing(self, entries):
+        if not self.guest_identified:
+            return
+        reason = None
+        if covering(entries, STARTUP_MARKER)[2] != 'tmpfs':
+            reason = 'marker_not_tmpfs'
+        else:
+            try:
+                values = read_startup_marker()
+            except OSError:
+                reason = 'marker_unreadable'
+            except ValueError:
+                reason = 'marker_invalid'
+            else:
+                self.startup_timings.update(zip(INITRD_TIMINGS, values))
+        if reason is not None:
+            self.timing_unavailable.update((name, reason) for name in INITRD_TIMINGS)
+
+    def capture_service_timing(self):
+        if not self.guest_identified or self.service_timing_read:
+            return
+        self.service_timing_read = True
+        # Query numeric properties once while the session is running, before
+        # cleanup can reset them. These are service-main times, not readiness.
+        for unit, fields in SYSTEMD_TIMINGS:
+            args = ['systemctl', 'show']
+            if unit is not None:
+                args.append(unit)
+            args.append('--property=' + ','.join(prop for prop, _name in fields))
+            try:
+                output = command(args, timeout=2)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                    UnicodeDecodeError):
+                for _property, name in fields:
+                    self.timing_unavailable[name] = 'systemd_query_failed'
+                continue
+            values = {}
+            if len(output) <= 1024:
+                for line in output.splitlines():
+                    key, separator, value = line.partition('=')
+                    if not separator or key in values:
+                        values = {}
+                        break
+                    values[key] = value
+            for prop, name in fields:
+                value = values.get(prop, '')
+                if re.fullmatch(r'[0-9]{1,20}', value) and 0 < int(value) < 2**64 - 1:
+                    self.startup_timings[name] = int(value) // 1000
+                else:
+                    self.timing_unavailable[name] = 'property_unavailable'
+
+    def report_timing(self):
+        for name, value in self.startup_timings.items():
+            self.metric(name + '_available', value is not None)
+            if value is None:
+                self.emit('QUALIFICATION UNAVAILABLE ' + name + '=' +
+                          self.timing_unavailable[name])
+            else:
+                self.metric(name, value)
 
     def policy(self):
         namespaces = all(os.readlink('/proc/self/ns/' + name) ==
@@ -181,6 +331,7 @@ class Observer:
         self.check('no_automatic_restart', state['Restart'] == 'no' and int(state['NRestarts']) == 0)
         if state['ActiveState'] not in ACTIVE:
             return False
+        self.capture_service_timing()
         group = state['ControlGroup']
         if group != '/system.slice/' + SESSION:
             raise RuntimeError('unexpected session cgroup')
@@ -225,7 +376,10 @@ class Observer:
                         continue
                     self.browser_seen = True
                     if self.first_browser_ms is None:
-                        self.first_browser_ms = (time.monotonic() - self.started) * 1000
+                        observed = time.monotonic()
+                        self.first_browser_ms = (observed - self.started) * 1000
+                        self.startup_timings['startup_browser_observed_monotonic_milliseconds'] = int(
+                            observed * 1000)
                         self.metric('browser_pid', pid)
                     try:
                         status = dict(line.split(':', 1) for line in capped(proc / 'status').splitlines())
@@ -322,12 +476,15 @@ class Observer:
                   ' duration_seconds=' + str(self.args.duration))
         self.emit('QUALIFICATION LIMIT session_memory_bytes=' + str(MEMORY_LIMIT))
         self.emit('QUALIFICATION LIMIT sample_interval_milliseconds=500')
-        self.metric('observer_start_uptime_milliseconds', float(capped('/proc/uptime', 128).split()[0]) * 1000)
         try:
             if os.geteuid() != 0:
                 raise RuntimeError('trusted root observer required')
             self.identify_guest()
+            self.startup_timings['startup_observer_start_monotonic_milliseconds'] = int(
+                self.started * 1000)
+            self.capture_uptime('observer_start_uptime_milliseconds')
             entries, volatile = self.policy()
+            self.capture_initrd_timing(entries)
             self.probes(entries, volatile)
             while time.monotonic() - self.started < self.args.duration and not self.interrupted:
                 self.policy()
@@ -375,9 +532,16 @@ class Observer:
                 console = os.open('/dev/tty1', os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
             except OSError:
                 self.check('native_console_available', False)
+        self.capture_uptime('startup_summary_uptime_milliseconds')
+        self.report_timing()
         for name, passed in sorted(self.checks.items()):
             self.emit('QUALIFICATION CHECK ' + name + (' PASS' if passed else ' FAIL'))
         self.emit('QUALIFICATION NOTE process_presence_is_not_ui_ready_latency')
+        self.emit('QUALIFICATION NOTE startup_uptime_and_monotonic_are_distinct_clocks_no_suspend')
+        self.emit('QUALIFICATION NOTE startup_service_main_start_is_not_compositor_readiness')
+        self.emit('QUALIFICATION NOTE startup_is_not_power_on_or_ui_ready_latency')
+        if self.args.environment == 'vm':
+            self.emit('QUALIFICATION NOTE vm_initrd_boundaries_are_synthetic_not_native_timing')
         self.emit('QUALIFICATION NOTE no_secure_ram_erasure_or_production_offline_certification')
         passed = bool(self.checks) and all(self.checks.values())
         self.emit('QUALIFICATION PASS' if passed else 'QUALIFICATION FAIL')
@@ -385,13 +549,32 @@ class Observer:
         if self.args.environment == 'native' and self.guest_identified:
             # A photo-readable final page, not a scrolling dump of every check.
             failed = [name for name, result in sorted(self.checks.items()) if not result]
+            def timing(name):
+                value = self.startup_timings[name]
+                return str(value) if value is not None else 'UNAVAILABLE'
+
             summary = [
                 'RockOS DIAGNOSTIC - PUBLIC VECTORS ONLY',
                 'QUALIFICATION PASS' if passed else 'QUALIFICATION FAIL',
                 'Checks: ' + str(len(self.checks)) + '; failed: ' + str(len(failed)),
-                'Observed browser process ms: ' + str(int(self.first_browser_ms or 0)),
-                'Process presence is NOT UI-ready latency.',
                 'Elapsed ms: ' + str(int((time.monotonic() - self.started) * 1000)),
+                'Startup /proc uptime ms: run=' + timing(INITRD_TIMINGS[0]) +
+                '; root=' + timing(INITRD_TIMINGS[1]),
+                'Final summary /proc uptime ms: ' + timing('startup_summary_uptime_milliseconds'),
+                'Startup MONOTONIC ms (distinct clock; no suspend):',
+                'systemd userspace=' + timing('startup_systemd_userspace_monotonic_milliseconds'),
+                'prepare main start=' + timing('startup_prepare_start_monotonic_milliseconds') +
+                '; exit=' + timing('startup_prepare_exit_monotonic_milliseconds'),
+                'seat main start=' + timing('startup_seat_start_monotonic_milliseconds') +
+                '; session main start=' + timing('startup_session_start_monotonic_milliseconds'),
+                'observer start=' + timing('startup_observer_start_monotonic_milliseconds') +
+                '; browser observed=' + timing('startup_browser_observed_monotonic_milliseconds'),
+                'Observed browser after observer ms: ' +
+                (str(int(self.first_browser_ms)) if self.first_browser_ms is not None else 'UNAVAILABLE'),
+                'UNAVAILABLE timing is not interval evidence.',
+                'Service-main start is NOT compositor readiness.',
+                'Process presence is NOT UI-ready latency.',
+                'Firmware/power-on time is NOT measured.',
                 'Session sampled memory max bytes: ' + str(self.sampled_max),
                 'Kernel memory peak bytes: ' + (str(self.kernel_peak) if self.kernel_peak is not None else 'UNAVAILABLE'),
                 'Session memory limit bytes: ' + str(MEMORY_LIMIT),

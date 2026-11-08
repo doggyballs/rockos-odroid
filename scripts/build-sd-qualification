@@ -162,11 +162,17 @@ def diagnostic_initrd(data, manifest, public_psbt=None):
     require(hashlib.sha256(init).hexdigest() == manifest['init_sha256'], 'Init manifest mismatch')
     require(init == (BASE / 'config/sd/init').read_bytes(), 'Unsupported init convention')
     require(members['root-uuid'][0].decode().strip() == manifest['root_uuid'], 'Init root UUID mismatch')
+    run_anchor = b'mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run || fail run-mount\n'
+    require(init.count(run_anchor) == 1, 'Unsupported RAM mount sequence')
+    run_marker = b'''read -r qualification_run_mounted_seconds qualification_idle_seconds 2>/dev/null < /proc/uptime || qualification_run_mounted_seconds=
+'''
     anchor = b'mount --move /proc /newroot/proc || fail proc-move\n'
     require(init.count(anchor) == 1, 'Unsupported switch_root sequence')
-    stage = b'''# Diagnostic-only, RAM-backed observer; immutable root/startup remain unchanged.
+    stage = b'''read -r qualification_root_ready_seconds qualification_idle_seconds 2>/dev/null < /proc/uptime || qualification_root_ready_seconds=
+# Diagnostic-only, RAM-backed observer; immutable root/startup remain unchanged.
 /bin/busybox mkdir -p /run/rockos-qualification /run/systemd/system/rockos-kiosk.target.wants || fail qualification-directory
 /bin/busybox chmod 0700 /run/rockos-qualification || fail qualification-mode
+(umask 077; printf 'initrd_run_mounted_seconds=%s\\ninitrd_root_ready_seconds=%s\\n' "$qualification_run_mounted_seconds" "$qualification_root_ready_seconds" > /run/rockos-qualification/startup-uptime) || fail qualification-startup
 /bin/busybox cp /qualification/observe.py /run/rockos-qualification/observe.py || fail qualification-observer
 /bin/busybox cp /qualification/rockos-qualification.service /run/systemd/system/rockos-qualification.service || fail qualification-unit
 /bin/busybox chmod 0600 /run/rockos-qualification/observe.py || fail qualification-mode
@@ -181,7 +187,7 @@ def diagnostic_initrd(data, manifest, public_psbt=None):
 /bin/busybox chmod 0600 /run/rockos-qualification/stage-psbt.py || fail public-psbt-mode
 /bin/busybox chmod 0644 /run/systemd/system/rockos-kiosk-prepare.service.d/public-psbt.conf || fail public-psbt-mode
 '''
-    changed_init = init.replace(anchor, stage + anchor)
+    changed_init = init.replace(run_anchor, run_anchor + run_marker).replace(anchor, stage + anchor)
     observer = (BASE / 'scripts/rockos-qualify').read_bytes()
     unit = (BASE / 'config/qualification/rockos-qualification.service').read_bytes()
     if public_psbt is not None:
@@ -328,6 +334,9 @@ def assemble(args):
                 'limitations': [
                     'Only boot initrd contents and ext2 allocation metadata changed; no root startup/policy changes',
                     'Root-owned observer and unit staged in RAM only; no persistent reports or app instrumentation',
+                    'Root-owned 0600 startup markers use /proc/uptime at RAM mount and root-ready boundaries only',
+                    '/proc uptime and systemd/Python monotonic are distinct clocks; no suspend during timing trials',
+                    'Service-main starts are not compositor readiness; no firmware, power-on or UI-ready timing claim',
                     'Observer stops the normal preparation unit at deadline/manual session end; no automatic restart',
                     'Source hash/manifests bind bytes, not independently authenticated firmware provenance',
                     'Process-presence timing is not UI-ready latency; sampled memory maximum is not kernel peak',
