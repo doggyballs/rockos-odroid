@@ -17,6 +17,8 @@ import tempfile
 import uuid
 import zlib
 
+from splash import compose
+
 BASE = Path(__file__).resolve().parent.parent
 MIB = 1024 * 1024
 BOOT_OFFSET = 16 * MIB
@@ -55,7 +57,7 @@ def cpio_entry(name, body, mode, inode, rdevminor=0):
     return prefix + b'\0' * (-len(prefix) % 4) + body + b'\0' * (-len(body) % 4)
 
 
-def initramfs(inputs, captured, root_uuid, kernel_release):
+def initramfs(inputs, captured, root_uuid, kernel_release, splash_pixels):
     records = []
     def add(name, body=b'', mode=stat.S_IFREG | 0o644, minor=0):
         records.append(cpio_entry(name, body, mode, len(records) + 1, minor))
@@ -75,7 +77,8 @@ def initramfs(inputs, captured, root_uuid, kernel_release):
         (BASE / 'config/standalone/etc/modprobe.d/rockos-waveshare-touch.conf').read_bytes())
     add('splash', mode=stat.S_IFDIR | 0o700)
     for source, name, mode in SPLASH_FILES:
-        add('splash/' + name, (BASE / source).read_bytes(), stat.S_IFREG | mode)
+        body = splash_pixels if name == 'logo.ppm' else (BASE / source).read_bytes()
+        add('splash/' + name, body, stat.S_IFREG | mode)
     add('TRAILER!!!')
     return gzip.compress(b''.join(records), mtime=0)
 
@@ -142,6 +145,18 @@ def assemble(args):
     with tarfile.open(inputs['runtime']) as tar:
         runtime = json.load(tar.extractfile('./usr/share/rockos/runtime-manifest.json'))
         require(runtime['profile'] == 'standalone-development', 'Development profile required')
+        application = runtime['application']
+        release = application['release']
+        require(isinstance(release, str) and
+                re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', release),
+                'Unsafe packaged application identifier')
+        packaged_pin = json.load(tar.extractfile('./opt/rockos-dev/release.json'))
+        require(packaged_pin == application, 'Packaged application metadata mismatch')
+        with tar.extractfile('./opt/rockos-dev/releases/' + release + '/entropylab.html') as html:
+            measured = hashlib.file_digest(html, 'sha256').hexdigest()
+        require(measured == application['html_sha256'] ==
+                runtime['application_measured_sha256'], 'Packaged application hash mismatch')
+    splash_pixels, splash_report = compose(BASE / 'config/splash/logo.ppm', application)
     root_uuid, boot_uuid = str(uuid.uuid4()), str(uuid.uuid4())
     disk_id = uuid.uuid4().int & 0xffffffff or 1
     with tempfile.TemporaryDirectory(prefix='rockos-sd-', dir=output.parent) as directory:
@@ -172,7 +187,8 @@ def assemble(args):
             require(kernel.read(4) == b'ARM\x64', 'Not an ARM64 kernel Image')
         dtb = captured / 'boot/dtbs' / kernel_release / 'rockchip/rk3566-odroid-m1s.dtb'
         shutil.copyfile(dtb, boot / 'rk3566-odroid-m1s.dtb')
-        (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid, kernel_release))
+        (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid, kernel_release,
+                                                  splash_pixels))
         text, script = boot_script(root_uuid)
         (boot / 'boot.cmd').write_text(text)
         (boot / 'boot.scr').write_bytes(script)
@@ -219,6 +235,7 @@ def assemble(args):
                   'builder_sha256': digest(Path(__file__)), 'init_sha256': digest(BASE / 'config/sd/init'),
                   'splash_inputs_sha256': {source: digest(BASE / source)
                                           for source, _name, _mode in SPLASH_FILES},
+                  'splash': splash_report,
                   'limitations': ['Captured vendor firmware is not source-reproduced or redistribution-qualified',
                                   'Pre-script vendor firmware fallback is not constrained by this image',
                                   'No native SD boot, successful standalone UI/lifecycle, offline or power-loss qualification',

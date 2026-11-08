@@ -133,15 +133,33 @@ Broad driver trimming is complete for now, not production qualification.
 
 Prototype SD builds now include a Linux-stage EntropyLab splash
 (`scripts/rockos-splash`, `config/splash/`), staged only in RAM by the initramfs.
-The existing logo is centered on black at 1024×600. The renderer accepts
+The existing logo is centered on black at 1024×600, with “EntropyLab” above
+and a smaller application-version label below. `scripts/splash.py` composes the
+lettering at image-build time using host-only Pillow and DejaVu Sans
+(`python3-pil`, `fonts-dejavu-core` on Debian/Ubuntu); neither fonts nor Pillow
+are installed on the appliance for this feature. The renderer accepts
 validated RGB565/BGR565 or byte-aligned 32-bit true-color framebuffers; unavailable
 or unsupported displays retain the console instead. Preparation stops the splash
 and restores its VT before seatd/Cage starts. A 30-second runtime deadline and
 bounded stop recovery prevent an indefinitely owned display. No application,
 kernel, DTB or vendor-bootloader changes are required.
 `logo.nologo=1` removes Linux penguins while retaining both boot consoles;
-the earlier Hardkernel logo is unchanged. Physical HDMI appearance and handoff
-still require a native trial. Boot-time optimization is deferred to the next version.
+the earlier Hardkernel logo is unchanged. The operator accepted the original
+logo-only splash appearance; the lettering revision has host-rendered visual
+evidence, not a new physical HDMI acceptance. Boot-time optimization is deferred
+to the next version.
+
+Splash identity comes from the hash-pinned runtime archive, not the checkout's
+current release configuration. The builder matches its application manifest,
+packaged release metadata and measured HTML hash before drawing the label.
+Release labels are `v1.0.0`; explicit `channel: edge` or `channel: commit`
+metadata uses `source_commit` (a full pinned 40-hex Git ID), displayed as
+`edge · c1037ba3a20d` or `commit · c1037ba3a20d`. Unknown channels and unpinned
+commit names are rejected. This formatting does not implement edge acquisition
+or establish source-to-artifact reproduction. The image manifest records the
+full application identity, pixel digest, composer digest, font hashes and
+Pillow version. Source URLs and full hashes belong in provenance details,
+not the splash; short labels are identification, not authentication.
 
 The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
 Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
