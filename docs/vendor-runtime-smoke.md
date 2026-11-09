@@ -1589,8 +1589,9 @@ unavailable; these are not cold-boot/UI latency measurements.
 
 Final restart and authenticated status reported all three kiosk services active,
 isolated management and root links down. EntropyLab's measured HTML hash remained
-the existing pin. The kiosk was left running; final visible HDMI return awaits
-operator confirmation. Logs/verdict:
+the existing pin. The kiosk was left running, and the operator subsequently
+confirmed EntropyLab visible on HDMI. Bounded native instrumented-crash and
+restart acceptance is complete; no repeat run was needed. Logs/verdict:
 `artifacts/management-crash-native-20261109/`.
 Physical power loss, reboot persistence, secure RAM erasure and production
 offline certification remain open. eMMC and application bytes were not changed.
