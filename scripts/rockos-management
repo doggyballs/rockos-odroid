@@ -23,6 +23,8 @@ EXEC = ROOT / 'exec'
 PREPARE = 'rockos-kiosk-prepare.service'
 SESSION = 'rockos-kiosk-session.service'
 SEAT = 'rockos-kiosk-seat.service'
+MANAGEMENT = 'rockos-management.service'
+CONSOLE = ROOT / 'console-visible'
 PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
 ACTIONS = ('status', 'qualify', 'restart', 'stop', 'crash')
@@ -79,6 +81,124 @@ def identity():
     require(run_mount['fstype'] == 'tmpfs' and 'noexec' in run_mount['options'].split(','))
     require(os.readlink('/proc/self/ns/user') == os.readlink('/proc/1/ns/user'))
     return config
+
+
+def process_start(pid):
+    return int(capped('/proc/' + str(pid) + '/stat', 4096).rsplit(b') ', 1)[1].split()[19])
+
+
+def public_address(value):
+    require(isinstance(value, str))
+    address = ipaddress.IPv4Address(value)
+    require(str(address) == value and not address.is_unspecified
+            and not address.is_multicast and not address.is_loopback)
+    return value
+
+
+def console_identity():
+    trusted(ROOT / 'ready.json')
+    ready = json.loads(capped(ROOT / 'ready.json', 1024))
+    require(isinstance(ready, dict) and set(ready) == {'pid', 'start_ticks', 'address', 'fingerprint'})
+    pid = ready['pid']
+    require(type(pid) is int and pid > 1 and type(ready['start_ticks']) is int and ready['start_ticks'] > 0)
+    public_address(ready['address'])
+    fingerprint = ready['fingerprint']
+    require(isinstance(fingerprint, str) and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', fingerprint))
+    digest = base64.b64decode(fingerprint[7:] + '=', validate=True)
+    require(len(digest) == 32 and base64.b64encode(digest).decode().rstrip('=') == fingerprint[7:])
+    properties = dict(line.split('=', 1) for line in call([
+        'systemctl', 'show', MANAGEMENT, '--property=MainPID,ActiveState']).splitlines())
+    require(properties == {'MainPID': str(pid), 'ActiveState': 'active'})
+    process = Path('/proc') / str(pid)
+    require(process.stat().st_uid == 0 and process_start(pid) == ready['start_ticks'])
+    require(capped(process / 'cmdline', 1024) ==
+            b'/usr/bin/python3\x00-I\x00/run/rockos-management/controller.py\x00serve\x00')
+    require(os.readlink(process / 'ns/net') != os.readlink('/proc/1/ns/net')
+            and os.readlink(process / 'ns/mnt') != os.readlink('/proc/1/ns/mnt'))
+    trusted(ROOT / 'lease.json')
+    lease_data = json.loads(capped(ROOT / 'lease.json', 128))
+    require(isinstance(lease_data, dict) and set(lease_data) == {'address'})
+    return public_address(lease_data['address']), fingerprint
+
+
+def console(mode='show'):
+    identity()
+    # Serialize refresh with the preparation start hook: a new session cannot
+    # acquire its seat until that hook has cleared this page and released us.
+    with open(ROOT / 'console.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if mode == 'refresh' and not CONSOLE.exists():
+            return
+        states = [call(['systemctl', 'show', unit, '--property=ActiveState', '--value']).strip()
+                  for unit in (SESSION, SEAT)]
+        if any(state not in ('inactive', 'failed') for state in states):
+            return
+        if mode != 'clear':
+            prepare = dict(line.split('=', 1) for line in call([
+                'systemctl', 'show', PREPARE, '--property=ActiveState,SubState']).splitlines())
+            if not (prepare['ActiveState'] in ('inactive', 'failed') or
+                    (prepare['ActiveState'] == 'deactivating' and prepare['SubState'] == 'stop-post')):
+                return
+            if any(path.exists() for path in (Path('/run/rockos-kiosk-owned'),
+                    Path('/run/rockos-chromium'), Path('/run/rockos-chromium-payload'),
+                    Path('/run/rockos-chromium-seat'))):
+                return
+        if CONSOLE.exists():
+            trusted(CONSOLE)
+        if mode == 'clear':
+            CONSOLE.unlink(missing_ok=True)
+            page = ''
+        else:
+            try:
+                address, fingerprint = console_identity()
+            except Exception:
+                address, fingerprint = 'UNAVAILABLE', 'UNAVAILABLE - DO NOT CONNECT'
+            page = '\r\n'.join((
+                'ROCKOS LOCAL MANAGEMENT',
+                'KIOSK STOPPED - CONNECTED DEVELOPMENT',
+                'PUBLIC TEST DATA ONLY - NEVER ENTER REAL SECRETS',
+                'NOT DEVICE-OFFLINE CERTIFIED', '',
+                'Management IPv4 address: ' + address,
+                'SSH port: 22 (bounded management commands only)',
+                'Host key fingerprint (SHA256, current RAM-only key):',
+                '  ' + fingerprint, '',
+                "Compare the ENTIRE fingerprint with your SSH client's prompt.",
+                'Use this trusted local HDMI screen, not network output.',
+                'If missing/different: do not connect or accept the host key.',
+                'Recheck after EVERY management restart or boot; keys change.', '',
+                'This page stays until the next session or boot.',
+                'Volatile state discarded; not secure RAM erasure.', ''))
+        fd = os.open('/dev/tty1', os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(4, 1))
+            if mode == 'clear':
+                # Never activate a VT or replace a running splash on startup.
+                current = bytearray(4)
+                fcntl.ioctl(fd, 0x4B3B, current, True)  # KDGETMODE
+                if struct.unpack('i', current)[0] != 0:
+                    return
+            else:
+                fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE, KD_TEXT, only after seat teardown
+                fcntl.ioctl(fd, 0x5606, 1)  # VT_ACTIVATE tty1; never during an active kiosk
+            body = ('\x1bc\x1b[?25l' + page).encode('ascii')
+            require(len(body) < 2048)
+            while body:
+                count = os.write(fd, body)
+                require(count > 0)
+                body = body[count:]
+            if mode != 'clear':
+                CONSOLE.write_text('tty1\n')
+        finally:
+            os.close(fd)
+
+
+def refresh_console():
+    try:
+        if CONSOLE.exists():
+            console('refresh')
+    except Exception:
+        print('ROCKOS MANAGEMENT LOCAL CONSOLE UNAVAILABLE', file=sys.stderr, flush=True)
 
 
 def syscall(name, *args):
@@ -169,6 +289,7 @@ def serve():
         if path.exists():
             trusted(path)
             path.unlink()
+    refresh_console()
     for name in ('controller.py', 'observer.py', 'authorized_keys'):
         trusted(ROOT / name)
     public = capped(ROOT / 'authorized_keys', 1024).decode().strip().split()
@@ -283,12 +404,26 @@ def serve():
         print('ROCKOS MANAGEMENT FINGERPRINT SHA256:' + fingerprint, flush=True)
         print('ROCKOS MANAGEMENT ADDRESS ' + address + ' PORT 22', flush=True)
         print('ROCKOS MANAGEMENT VERIFY HOST KEY VIA TRUSTED CONSOLE ON EVERY BOOT', flush=True)
-        (ROOT / 'ready.json').write_text(json.dumps({'pid': os.getpid(), 'address': address, 'fingerprint': 'SHA256:' + fingerprint}))
+        (ROOT / 'ready.json').write_text(json.dumps({'pid': os.getpid(), 'start_ticks': process_start(os.getpid()),
+                                                    'address': address, 'fingerprint': 'SHA256:' + fingerprint}))
         notify('READY=1\nSTATUS=Connected development; not device-offline certified')
+        last_lease = object()
         while True:
             require(all(child.poll() is None for child in children))
             time.sleep(0.5)
+            # Refresh only when the public lease changes, never on a timer that
+            # repaints over diagnostics. Missing/invalid leases remove trust.
+            try:
+                trusted(ROOT / 'lease.json')
+                current_lease = capped(ROOT / 'lease.json', 128)
+            except Exception:
+                current_lease = None
+            if current_lease != last_lease:
+                refresh_console()
+                last_lease = current_lease
     finally:
+        (ROOT / 'ready.json').unlink(missing_ok=True)
+        refresh_console()
         # Drop the physical carrier administratively before the last namespace
         # holder disappears and Linux returns the interface to the root netns.
         try:
@@ -304,7 +439,6 @@ def serve():
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-        (ROOT / 'ready.json').unlink(missing_ok=True)
         (ROOT / 'hostkey').unlink(missing_ok=True)
 
 
@@ -336,19 +470,25 @@ def command(action):
                                     timeout=150 if config['environment'] == 'vm' else 65)
             return result.returncode
         if action in ('stop', 'restart'):
-            call(['systemctl', 'stop', SESSION, SEAT, PREPARE], timeout=25)
+            # Ordered session/seat/preparation stop limits are 10 + 10 + 15s.
+            call(['systemctl', 'stop', SESSION, SEAT, PREPARE], timeout=40)
         if action == 'restart':
             call(['systemctl', 'reset-failed', PREPARE, SEAT, SESSION])
             call(['systemctl', 'start', SESSION], timeout=200 if config['environment'] == 'vm' else 40)
         elif action == 'crash':
             call(['systemctl', 'kill', '--signal=KILL', '--kill-whom=all', SESSION])
-            deadline = time.monotonic() + 15
+            # Allow the configured ordered stop chain, not just one unit's
+            # 15s limit. Failed dependency cleanup is still an immediate error.
+            deadline = time.monotonic() + 35
             while time.monotonic() < deadline:
                 states = status(config)['kiosk']
+                require(states['prepare'] != 'failed' and states['seat'] != 'failed')
                 if all(value in ('inactive', 'failed') for value in states.values()):
                     break
                 time.sleep(0.1)
-            require(all(value in ('inactive', 'failed') for value in status(config)['kiosk'].values()))
+            states = status(config)['kiosk']
+            require(states['prepare'] == 'inactive' and states['seat'] == 'inactive'
+                    and states['session'] in ('inactive', 'failed'))
         report = status(config)
         report['command'] = action
         print(json.dumps(report, sort_keys=True), flush=True)
@@ -374,6 +514,10 @@ def main():
     if action == 'lease':
         require(len(sys.argv) == 3)
         lease(sys.argv[2])
+        return 0
+    if action == 'console':
+        require(len(sys.argv) == 2 or (len(sys.argv) == 3 and sys.argv[2] in ('clear', 'refresh')))
+        console(sys.argv[2] if len(sys.argv) == 3 else 'show')
         return 0
     require(action == 'serve' and len(sys.argv) == 2)
     serve()

@@ -1392,3 +1392,73 @@ prototype-splash/trim3 rollback archives remain untouched. Final read-only nativ
 status still reported all three kiosk units active, isolated management and
 root links down. No card-reader identity or flash preflight is claimed while
 the SD remains in the running board.
+
+#### Trusted local management page — 2026-11-09
+
+The operator reported flash/readback PASS for the stop-order-corrected image.
+Its new boot was not authenticated: a photographed SSH host-key prompt is a
+network-originated identity claim, not independent local verification. The
+operator approved a persistent development-only HDMI page after End Session,
+instead of a startup delay or changes to EntropyLab.
+
+The management derivative now installs a RAM-only preparation drop-in. After
+normal kiosk cleanup and splash release, a local-only controller operation
+restores tty1 text mode and displays the current DHCP IPv4 address, full
+SHA256 host-key fingerprint and connected-development/public-test-data warning.
+It stays until the next session or boot. Before rendering, the controller
+checks stopped session/seat state and removed runtime paths; it does not take
+the VT from an active kiosk. Restart clears the page without interrupting an
+active graphics VT. No new SSH command, shell or upload capability is exposed.
+
+Identity comes from bounded root-owned records and the live management
+service: PID, process start ticks, controller command and isolated namespaces
+must match. The displayed address follows the current lease. Missing/stale/
+invalid identity renders `UNAVAILABLE - DO NOT CONNECT` without a fingerprint.
+Management shutdown invalidates the ready record and refreshes an already
+visible page. Host keys remain per-boot/service-start RAM-only; never trust
+an earlier boot's key or a network prompt alone.
+
+The first expanded display run exposed a separate command-wait mismatch:
+`crash` returned unavailable after its 15-second wait, but the immediately
+following real SSH status reported preparation/seat inactive and session
+failed, as expected after SIGKILL. The ordered units have 10/10/15-second
+stop limits. The command now waits up to35 seconds for crash teardown and
+up to40 seconds for synchronous stop; service limits are unchanged. Failed
+preparation/seat cleanup is explicitly rejected, not accepted as a stopped
+state. Initial failure and diagnosis remain in
+`artifacts/management-console-vm-20261109/` and
+`artifacts/management-console-crash-probe-20261109/`.
+
+Final image `/dev/shm/rockos-m1s-management-console-20261109.img`,
+SHA-256 `0b9c71c47bd79fd64f2b91eb580ec21859cf61ca257c10bcd72b436a3fb6c57c`,
+passed construction and filesystem checks. Root filesystem and firmware
+prefix remain byte-identical; kernel, DTB, boot scripts and application are
+unchanged. Payload manifest SHA-256 is
+`5a9852e9940bf37df024e12bb4de2c9cef64708470f166da140a0f0c9bd7bf7a`.
+
+The actual ARM64 SSH/VT VM run passed **79 management/display checks and35
+unchanged observer checks**. Stop, persistence, restart, forced crash and
+restart-after-crash passed; failed preparation Result remained independently
+monitored. Missing/stale identity supplied no fingerprint. Local console
+operations did not steal an active VT, and all remote console requests were
+denied. Evidence:
+`artifacts/management-console-final-vm-20261109/verdict.json`.
+Actual1024x600 framebuffer captures matched across stopped/persistent/final
+states; the final image was visually inspected in `stopped-final.png`.
+Cage remains headless in this fixture: these are real Linux VT/framebuffer
+checks, not native HDMI/touch or application-rendering acceptance.
+
+The corrected local-page image is not yet flashed. Native page legibility,
+trusted fingerprint matching and corrected native crash/restart acceptance
+require the operator to power off and return the removable SD for fresh
+target identification and guarded flash/readback. No eMMC write, live policy
+patch, arbitrary SSH API or unverified SSH login was performed.
+
+Durable archive and manifest:
+`artifacts/rockos-m1s-management-console-20261109.img.xz` and `.img.json`.
+XZ integrity and decompression to the final image SHA-256 passed; the copied
+archive/manifest were synced and compared byte-for-byte. Available disk space
+could not hold both development management archives. Only after verification
+of the replacement archive, the superseded stopfix archive was retired; its
+manifest and evidence remain. Accepted normal prototype-splash/trim3 rollback
+archives and eMMC remain untouched.

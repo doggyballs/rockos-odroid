@@ -373,7 +373,7 @@ def write_new(path, content):
         stream.write(content)
 
 
-def module_inputs(root):
+def module_inputs(root, extra_stems=()):
     dependency_file = regular(root / 'modules.dep')
     dependencies = {}
     for line in dependency_file.read_text().splitlines():
@@ -395,7 +395,7 @@ def module_inputs(root):
 
     # ext4 requests its metadata-checksum crypto driver dynamically; modules.dep
     # does not express that dependency, and this minimal initramfs has no modprobe.
-    for stem in ('virtio_mmio', 'virtio_blk', 'crc32c_generic', 'ext4', 'virtio_net'):
+    for stem in ('virtio_mmio', 'virtio_blk', 'crc32c_generic', 'ext4', 'virtio_net', *extra_stems):
         matches = list(root.rglob(stem + '.ko.xz'))
         require(len(matches) == 1, 'Required VM module is not unique')
         add(str(matches[0].relative_to(root)))

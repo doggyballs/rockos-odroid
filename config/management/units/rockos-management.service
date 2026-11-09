@@ -8,6 +8,8 @@ ConditionPathExists=/run/rockos-management/runtime.json
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/python3 -I /run/rockos-management/controller.py serve
+# Also invalidates a published local page after an uncatchable daemon failure.
+ExecStopPost=-/usr/bin/python3 -I /run/rockos-management/controller.py console refresh
 TimeoutStartSec=45
 TimeoutStopSec=10
 Restart=no

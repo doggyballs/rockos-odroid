@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual isolated Ethernet SSH in QEMU; not native or offline certification."""
+"""Exercise real isolated SSH and Linux VT framebuffer in QEMU, not native HDMI."""
 import argparse
 import base64
 import gzip
@@ -28,7 +28,12 @@ require = VM.require
 # Independent trusted-serial monitor, running in PID1's namespaces, not over SSH.
 # The unchanged shared observer is invoked through the real remote qualify command.
 WATCHDOG = r'''import os
+import base64
+import fcntl
+import hashlib
 import json
+import struct
+import termios
 from pathlib import Path
 import time
 import subprocess
@@ -37,9 +42,79 @@ def check(ok):
     if not ok:
         raise RuntimeError('management isolation failure')
 
+
+def screen():
+    with open('/dev/vcsa1', 'rb') as stream:
+        data = stream.read(32769)
+    check(4 < len(data) <= 32768)
+    rows, columns = data[:2]
+    check(1 <= rows <= 100 and 64 <= columns <= 200 and len(data) == 4 + rows * columns * 2)
+    cells = data[4::2]
+    check(all(32 <= byte <= 126 for byte in cells))
+    return rows, columns, cells
+
+def vt_state():
+    with open('/dev/tty1', 'rb', buffering=0) as tty:
+        mode = struct.unpack('i', fcntl.ioctl(tty, 0x4B3B, bytes(4)))[0]  # KDGETMODE
+        active = struct.unpack('HHH', fcntl.ioctl(tty, 0x5603, bytes(6)))[0]
+    return mode, active
+
+def display_record(label):
+    ready_path = Path('/run/rockos-management/ready.json')
+    original = None
+    try:
+        if label.startswith('unavailable-'):
+            original = ready_path.read_bytes()
+            if label == 'unavailable-missing':
+                ready_path.unlink()
+            else:
+                stale = json.loads(original)
+                stale['start_ticks'] += 1
+                ready_path.write_text(json.dumps(stale))
+            subprocess.run(['/usr/bin/python3', '-I', '/run/rockos-management/controller.py',
+                            'console', 'refresh'], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15, check=True)
+        rows, columns, cells = screen()
+        if label.startswith('active-'):
+            # Exercise guards on another foreground VT, not a pretend Cage UI.
+            with open('/dev/tty1', 'rb', buffering=0) as tty:
+                fcntl.ioctl(tty, 0x5606, 2)  # VT_ACTIVATE
+                fcntl.ioctl(tty, 0x5607, 2)  # VT_WAITACTIVE
+            before = vt_state()
+            check(before[1] == 2)
+            for argv in (('console',), ('console', 'clear'), ('console', 'refresh')):
+                subprocess.run(['/usr/bin/python3', '-I', '/run/rockos-management/controller.py', *argv],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True)
+                check(screen() == (rows, columns, cells) and vt_state() == before)
+        mode, active = vt_state()
+        record = {'label': label, 'rows': rows, 'columns': columns,
+                  'mode': mode, 'active_vt': active,
+                  'cells_sha256': hashlib.sha256(cells).hexdigest(),
+                  'page_present': b'ROCKOS LOCAL MANAGEMENT' in cells,
+                  'fingerprint_present': b'SHA256:' in cells}
+        if not label.startswith('active-'):
+            record['cells'] = base64.b64encode(cells).decode('ascii')
+        print('MANAGEMENT VM DISPLAY ' + json.dumps(record, separators=(',', ':')), flush=True)
+    finally:
+        if original is not None:
+            ready_path.write_bytes(original)
+            subprocess.run(['/usr/bin/python3', '-I', '/run/rockos-management/controller.py',
+                            'console', 'refresh'], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15, check=True)
+
 try:
     check(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
     check(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+    channel = os.open('/dev/ttyAMA0', os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    settings = termios.tcgetattr(channel)
+    settings[3] &= ~(termios.ECHO | termios.ICANON)
+    settings[6][termios.VMIN] = 0
+    settings[6][termios.VTIME] = 0
+    termios.tcsetattr(channel, termios.TCSANOW, settings)
+    pending = b''
+    labels = {'active-initial', 'active-qualified', 'active-restarted', 'active-crashed',
+              'stopped-explicit', 'stopped-persistent', 'stopped-final',
+              'unavailable-missing', 'unavailable-stale'}
     for tick in range(880):
         check({p.name for p in Path('/sys/class/net').iterdir()} == {'lo'})
         for name in ('tcp', 'tcp6', 'udp', 'udp6'):
@@ -65,6 +140,16 @@ try:
             ['systemctl', 'show', 'rockos-kiosk-prepare.service', '--property=Result', '--value'],
             timeout=5).strip()
         check(result == b'success')
+        try:
+            pending += os.read(channel, 256)
+        except BlockingIOError:
+            pass
+        check(len(pending) <= 256)
+        while b'\n' in pending:
+            request, pending = pending.split(b'\n', 1)
+            label = request.decode('ascii')
+            check(label in labels)
+            display_record(label)
         print('MANAGEMENT VM HEARTBEAT ' + str(tick), flush=True)
         time.sleep(1)
     raise RuntimeError('monitor deadline')
@@ -82,6 +167,7 @@ class Serial:
         self.heartbeat = -1
         self.failed = False
         self.records = []
+        self.displays = {}
         self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
 
@@ -110,14 +196,28 @@ class Serial:
                     self.address = '10.0.2.15'
                 elif re.fullmatch(r'MANAGEMENT VM HEARTBEAT [0-9]+', line):
                     self.heartbeat = int(line.rsplit(' ', 1)[1])
+                elif line.startswith('MANAGEMENT VM DISPLAY '):
+                    try:
+                        record = json.loads(line.removeprefix('MANAGEMENT VM DISPLAY '))
+                        label = record['label']
+                        require(label in {'active-initial', 'active-qualified', 'active-restarted',
+                                          'active-crashed', 'stopped-explicit', 'stopped-persistent', 'stopped-final',
+                                          'unavailable-missing', 'unavailable-stale'}
+                                and label not in self.displays, 'Invalid display record')
+                        self.displays[label] = record
+                    except (ValueError, KeyError, TypeError, RuntimeError):
+                        self.failed = True
                 elif line == 'MANAGEMENT VM FAIL' or line.startswith('VM INIT FAIL '):
                     self.failed = True
+                    if len(line) < 256 and VM.PROTOCOL.fullmatch(line):
+                        self.records.append(line)
                 elif len(line) < 256 and VM.PROTOCOL.fullmatch(line):
                     if len(self.records) < 4096:
                         self.records.append(line)
                     if line.endswith('FAIL'):
                         self.failed = True
-            if len(pending) > 4096:
+            if len(pending) > 65536:
+                self.failed = True
                 pending = b''
 
     def wait(self, predicate, process, timeout=300):
@@ -182,7 +282,69 @@ def ssh_command(port, client, known_hosts, command=None, options=()):
                           stderr=subprocess.PIPE, timeout=240)
 
 
-def exercise(process, serial, work, port, client, wrong_client, report):
+class QMP:
+    """Bounded local control channel; only capabilities and framebuffer capture."""
+
+    def __init__(self, path, process):
+        self.path, self.process = path, process
+        self.socket = None
+        self.stream = None
+
+    def __enter__(self):
+        deadline = time.monotonic() + 20
+        while not self.path.exists():
+            require(self.process.poll() is None and time.monotonic() < deadline,
+                    'QMP socket unavailable')
+            time.sleep(0.1)
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket.settimeout(15)
+        try:
+            self.socket.connect(str(self.path))
+            self.stream = self.socket.makefile('rwb')
+            require('QMP' in self.receive(), 'Invalid QMP greeting')
+            self.execute('qmp_capabilities')
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        if self.stream is not None:
+            self.stream.close()
+        if self.socket is not None:
+            self.socket.close()
+
+    def receive(self):
+        line = self.stream.readline(65537)
+        require(line.endswith(b'\n') and len(line) <= 65536, 'Invalid QMP response')
+        return json.loads(line)
+
+    def execute(self, command, arguments=None):
+        request = {'execute': command, 'id': command}
+        if arguments is not None:
+            request['arguments'] = arguments
+        self.stream.write(json.dumps(request).encode('ascii') + b'\n')
+        self.stream.flush()
+        for _ in range(64):
+            response = self.receive()
+            if response.get('id') == command:
+                require('return' in response and 'error' not in response, 'QMP command failed')
+                return response['return']
+        raise RuntimeError('QMP event bound exceeded')
+
+    def screendump(self, path):
+        require(not os.path.lexists(path), 'Framebuffer output already exists')
+        self.execute('screendump', {'filename': str(path), 'format': 'ppm'})
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 8 * 1024 * 1024,
+                'Framebuffer output exceeds bound')
+        header, geometry, maximum, pixels = path.read_bytes().split(b'\n', 3)
+        require(header == b'P6' and geometry == b'1024 600' and maximum == b'255'
+                and len(pixels) == 1024 * 600 * 3 and len(set(pixels)) > 1,
+                'Framebuffer is not the expected nonblank 1024x600 scanout')
+
+
+def exercise(process, serial, work, port, client, wrong_client, report, qmp, output):
     serial.wait(lambda: serial.hostkey and serial.fingerprint and serial.address
                 and serial.heartbeat >= 0, process)
     key_bytes = base64.b64decode(serial.hostkey.split()[1], validate=True)
@@ -194,10 +356,12 @@ def exercise(process, serial, work, port, client, wrong_client, report):
     report['host_key_trust'] = 'Pinned from the local QEMU trusted serial pipe; never TOFU or disabled checking'
 
     def check(name, ok):
+        report['stage'] = name
         report['checks'][name] = bool(ok)
         require(ok and not serial.failed, 'Remote management acceptance failed')
 
     def allowed(command):
+        report['stage'] = 'ssh-' + command
         result = ssh_command(port, client, known, command)
         check('allowed-' + command, result.returncode == 0)
         require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
@@ -219,7 +383,49 @@ def exercise(process, serial, work, port, client, wrong_client, report):
               all(value == 'active' if active else value in ('inactive', 'failed')
                   for value in states.values()))
 
+    def display(label, stopped=False, unavailable=False):
+        report['stage'] = label
+        process.stdin.write((label + '\n').encode('ascii'))
+        process.stdin.flush()
+        serial.wait(lambda: label in serial.displays, process, timeout=60)
+        record = serial.displays[label]
+        check(label + '-text-mode', record.get('mode') == 0)
+        if not stopped and not unavailable:
+            check(label + '-page-hidden', record.get('page_present') is False
+                  and record.get('fingerprint_present') is False)
+            report.setdefault('display_records', []).append(record)
+            return
+        check(label + '-foreground-tty1', record.get('active_vt') == 1)
+        cells = base64.b64decode(record.pop('cells'), validate=True)
+        rows, columns = record['rows'], record['columns']
+        check(label + '-bounded-text', 1 <= rows <= 100 and 64 <= columns <= 200
+              and len(cells) == rows * columns and all(32 <= byte <= 126 for byte in cells))
+        text = '\n'.join(cells[index:index + columns].decode('ascii').rstrip()
+                         for index in range(0, len(cells), columns)).rstrip() + '\n'
+        check(label + '-screen-digest', hashlib.sha256(cells).hexdigest() == record['cells_sha256'])
+        # Preserve bounded public VT evidence even if a page assertion fails;
+        # never retain raw SSH output or serial logs.
+        text_path = output / (label + '.txt')
+        VM.write_new(text_path, text.encode('ascii'))
+        record['visible_text'] = text_path.name
+        report.setdefault('display_records', []).append(record)
+        if not unavailable:
+            frame = output / (label + '.ppm')
+            qmp.screendump(frame)
+            record['framebuffer'] = frame.name
+            record['framebuffer_sha256'] = VM.digest(frame)
+            check(label + '-framebuffer-captured', True)
+        if unavailable:
+            check(label + '-identity-unavailable', 'UNAVAILABLE' in text
+                  and 'SHA256:' not in text and fingerprint not in text)
+        else:
+            check(label + '-public-identity', 'Management IPv4 address: ' + serial.address in text
+                  and fingerprint in text)
+        check(label + '-development-warning', 'CONNECTED DEVELOPMENT' in text
+              and 'PUBLIC TEST DATA ONLY' in text)
+
     kiosk_state('initial-kiosk-active', True)
+    display('active-initial')
     result = ssh_command(port, wrong_client, known, 'status')
     check('wrong-client-key-denied', result.returncode == 255 and b'Permission denied' in result.stderr)
     result = ssh_command(port, client, known, 'status',
@@ -233,7 +439,9 @@ def exercise(process, serial, work, port, client, wrong_client, report):
     check('wrong-host-key-denied', result.returncode == 255 and
           (b'Host key verification failed' in result.stderr or b'HOST IDENTIFICATION HAS CHANGED' in result.stderr))
     for name, command in (('shell', None), ('arbitrary-command', 'id'), ('command-injection', 'status; id'),
-                          ('reboot', 'reboot'), ('scp', 'scp -t /tmp/test')):
+                          ('reboot', 'reboot'), ('scp', 'scp -t /tmp/test'),
+                          ('local-console', 'console'), ('local-console-clear', 'console clear'),
+                          ('local-console-refresh', 'console refresh')):
         result = ssh_command(port, client, known, command)
         check(name + '-denied', result.returncode != 0 and result.returncode != 255)
     result = ssh_command(port, client, known, 'sftp', ('-s',))
@@ -267,16 +475,28 @@ def exercise(process, serial, work, port, client, wrong_client, report):
     kiosk_state('qualify-stopped-kiosk', False)
     allowed('restart')
     kiosk_state('restart-after-qualify-active', True)
+    display('active-qualified')
     allowed('stop')
     kiosk_state('stop-cleanup', False)
+    display('stopped-explicit', stopped=True)
+    previous = serial.heartbeat
+    serial.wait(lambda: serial.heartbeat >= previous + 2, process, timeout=15)
+    display('stopped-persistent', stopped=True)
+    check('stopped-page-persists', serial.displays['stopped-explicit']['cells_sha256']
+          == serial.displays['stopped-persistent']['cells_sha256'])
     allowed('restart')
     kiosk_state('restart-after-stop-active', True)
+    display('active-restarted')
     allowed('crash')
     kiosk_state('crash-cleanup', False)
     allowed('restart')
     kiosk_state('restart-after-crash-active', True)
+    display('active-crashed')
     allowed('stop')
     kiosk_state('final-stop-cleanup', False)
+    display('stopped-final', stopped=True)
+    display('unavailable-missing', unavailable=True)
+    display('unavailable-stale', unavailable=True)
     previous = serial.heartbeat
     serial.wait(lambda: serial.heartbeat > previous, process, timeout=15)
     check('independent-root-network-monitor', not serial.failed and serial.heartbeat > previous)
@@ -304,7 +524,7 @@ def main():
     require(len(kernels) == 1, 'One retained ARM64 VM kernel required')
     source_kernel = VM.regular(kernels[0])
     modules = VM.module_inputs(BASE / 'artifacts/standalone-smoke-kernel/lib/modules' /
-                              source_kernel.name.removeprefix('vmlinuz-'))
+                              source_kernel.name.removeprefix('vmlinuz-'), extra_stems=('virtio-gpu',))
     busybox = VM.regular(BASE / 'artifacts/sd-vendor-inputs/busybox-arm64')
     observer = VM.regular(BASE / 'scripts/rockos-qualify')
     builder = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/build-sd-image')))
@@ -321,7 +541,10 @@ def main():
                       'One QEMU ARM64 TCG boot with user networking; only host loopback SSH port is forwarded',
                       'Image management payload/unit reused; RAM-only test client public key and environment=vm replace native values',
                       'Independent trusted-serial watchdog continuously checks root network and /run noexec',
-                      'Remote qualify invokes unchanged observer in PID1 network namespace and stops kiosk'],
+                      'Remote qualify invokes unchanged observer in PID1 network namespace and stops kiosk',
+                      'Modern virtio-gpu with kernel dependency closure drives actual Linux tty1 framebuffer; QMP retains PPM scanout',
+                      'Cage remains headless: VT page evidence is not EntropyLab GUI or native HDMI evidence'],
+                  'display_scope': 'Actual Linux VT text and virtio framebuffer, not native HDMI or headless Cage UI',
                   'inputs': {'runner_sha256': VM.digest(Path(__file__)), 'qemu_sha256': VM.digest(qemu),
                              'kernel_sha256': VM.digest(source_kernel), 'observer_sha256': VM.digest(observer),
                              'busybox_sha256': VM.digest(busybox),
@@ -330,9 +553,10 @@ def main():
                                       'physical power loss', 'secure RAM erasure', 'production readiness']}
         try:
             # Large initramfs/kernel/snapshot files never consume the small host root filesystem.
-            with tempfile.TemporaryDirectory(prefix='rockos-management-vm-', dir='/dev/shm') as temporary, \
-                    tempfile.TemporaryDirectory(prefix='.ephemeral-client-', dir=output) as key_directory:
+            with tempfile.TemporaryDirectory(prefix='rockos-management-vm-', dir='/dev/shm') as temporary:
                 work = Path(temporary)
+                key_directory = work / 'ephemeral-client'
+                key_directory.mkdir(mode=0o700)
                 files = management_files(fd, manifest, work)
                 # Only ssh-keygen/ssh access private contents; no reads, logs or retained keys.
                 client, wrong_client = Path(key_directory) / 'client', Path(key_directory) / 'wrong-client'
@@ -371,18 +595,23 @@ def main():
                 command = [str(qemu), '-machine', 'virt', '-accel', 'tcg', '-cpu', 'max',
                            '-m', '2048', '-smp', '2', '-nodefaults', '-display', 'none',
                            '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
+                           '-qmp', 'unix:' + str(work / 'qmp.sock') + ',server=on,wait=off',
+                           '-global', 'virtio-mmio.force-legacy=false',
+                           '-device', 'virtio-gpu-device,xres=1024,yres=600',
                            '-netdev', 'user,id=management,restrict=on,hostfwd=tcp:127.0.0.1:' + str(port) + '-:22',
                            '-device', 'virtio-net-device,netdev=management', '-kernel', str(kernel), '-initrd', str(initrd),
-                           '-append', 'console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip panic=1 systemd.show_status=no',
+                           '-append', 'console=tty1 console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip panic=1 systemd.show_status=no consoleblank=0',
                            '-drive', 'if=none,id=sd,format=raw,snapshot=on,file=/proc/self/fd/' + str(fd),
                            '-device', 'virtio-blk-device,drive=sd']
                 environment = os.environ.copy()
-                environment.update(LD_LIBRARY_PATH=str(libraries), TMPDIR=str(work))
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                environment.update(LD_LIBRARY_PATH=str(libraries),
+                                   QEMU_MODULE_DIR=str(libraries / 'qemu'), TMPDIR=str(work))
+                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT, env=environment, pass_fds=(fd,), start_new_session=True)
                 serial = Serial(process.stdout)
                 try:
-                    exercise(process, serial, work, port, client, wrong_client, report)
+                    with QMP(work / 'qmp.sock', process) as qmp:
+                        exercise(process, serial, work, port, client, wrong_client, report, qmp, output)
                 finally:
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGTERM)
@@ -393,13 +622,17 @@ def main():
                             process.wait()
                     serial.thread.join(timeout=5)
                     process.stdout.close()
+                    process.stdin.close()
                     report['serial_records'] = serial.records
+                    report['last_heartbeat'] = serial.heartbeat
+                    report['guest_failed'] = serial.failed
                 report['checks']['source-image-unchanged'] = VM.descriptor_digest(fd) == args.sha256 and all(
                     getattr(image.stat(), field) == getattr(info, field)
                     for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
                 if all(report['checks'].values()):
                     report['verdict'] = 'PASS'
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as error:
+            report['failure_type'] = type(error).__name__
             report['failure'] = 'Management VM acceptance failed or interrupted; raw guest/SSH diagnostics suppressed'
         finally:
             VM.write_new(output / 'verdict.json', (json.dumps(report, indent=2, sort_keys=True) + '\n').encode())

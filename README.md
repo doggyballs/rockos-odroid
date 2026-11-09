@@ -203,12 +203,21 @@ the kiosk**. `restart` explicitly starts a new session; `crash` kills the kiosk
 session to exercise cleanup, not the board or management service.
 
 The server generates its host key only in guest RAM. On **every boot or service
-restart**, obtain the `ROCKOS MANAGEMENT ADDRESS` and `FINGERPRINT SHA256:...`
-records through the trusted local console/serial path. Verify any network-scanned
-public key against that fingerprint before adding it to a dedicated known-hosts
-file. A DHCP lease or `ssh-keyscan` result alone is not authentication. Never
-disable host-key checking or accept an unverified replacement key. If the local
-record is unavailable, remote access remains unverified.
+restart**, verify its full fingerprint through a trusted local path. In this
+development image, tap **End Session**: after kiosk cleanup, HDMI shows the
+current management IPv4 address and full `SHA256:...` fingerprint. The page
+persists until the next session or boot; no startup display delay is added.
+It is local-only, not a new SSH command, and never interrupts an active kiosk.
+Missing, stale or invalid management identity shows **UNAVAILABLE — DO NOT
+CONNECT**, without a fingerprint. The page warns that this is connected
+development for public test data, not an offline-certified device.
+
+Compare that local fingerprint with the SSH client's entire fingerprint before
+accepting its key, or verify a network-scanned public key before adding it to a
+dedicated known-hosts file. The trusted local serial records remain available.
+A DHCP lease, network prompt or `ssh-keyscan` result alone is not authentication.
+Never disable host-key checking or accept an unverified replacement key. If
+the local record is unavailable, remote access remains unverified.
 
 Build flow (unprivileged; no media writes):
 
@@ -229,16 +238,18 @@ the source image's renderer and branded pixels. Splash startup is wanted but has
 no Before/After relationship with preparation: synchronous handoff/cleanup stops
 must not wait on reverse shutdown ordering. The handoff still completes before
 seatd/Cage starts; failures are not hidden with asynchronous stops or longer
-timeouts.
+service stop timeouts.
 
 
 The VM runner uses real SSH, pins the host key from its trusted serial pipe,
 checks authentication/command denials and kiosk lifecycle operations, and invokes
 the unchanged confinement observer. It also stages the actual packaged splash
 files and rejects a failed preparation-unit Result independently of the
-observer's stopped-state/path checks. It uses a Debian VM kernel and headless
-display overrides; it cannot accept native HDMI/touch, power loss, secure RAM
-erasure or production offline behavior. Keep the accepted normal SD image as
+observer's stopped-state/path checks. Actual Linux VT text and virtio framebuffer
+captures verify the management page, persistence, restart clearing and rejection
+of missing/stale identity. It uses a Debian VM kernel with headless Cage; it
+cannot accept native HDMI/touch, power loss, secure RAM erasure or production
+offline behavior. Keep the accepted normal SD image as
 rollback and leave eMMC untouched. See the
 [management evidence](docs/vendor-runtime-smoke.md#ethernet-development-management-p04-auto--2026-11-08).
 
