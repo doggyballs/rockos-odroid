@@ -1595,3 +1595,44 @@ restart acceptance is complete; no repeat run was needed. Logs/verdict:
 `artifacts/management-crash-native-20261109/`.
 Physical power loss, reboot persistence, secure RAM erasure and production
 offline certification remain open. eMMC and application bytes were not changed.
+
+#### Accepted archive and controlled power-loss pretrial — 2026-11-09
+
+The natively accepted instrumented-crash image is now durably preserved as
+`artifacts/rockos-m1s-management-crash-20261109.img.xz`, with its existing
+`.img.json` manifest. XZ integrity passed; decompression produced SHA-256
+`884e441da15d0e9227622980e69008529b680ccf40380c61a9f3f238f74e2018`.
+The durable archive/manifest were synced and compared byte-for-byte with their
+RAM originals. Disk space could not retain both management archives. Only
+after replacement verification, the superseded console-management archive was
+retired; its manifest/evidence and accepted normal rollback images remain.
+The latest accepted image no longer depends on host RAM for preservation.
+
+P45-POWER-01 is a bounded power-loss recovery and image-integrity trial, not
+complete P45 acceptance. A fresh strictly authenticated pretrial status showed
+all three kiosk services active, isolated management and root links down.
+Baseline/limits: `artifacts/power-loss-integrity-20261109/pretrial.json`.
+
+Coordinated sequence:
+
+1. With only public test data and the kiosk running, the operator removes
+   ODROID power without End Session. Wait until fully unpowered before moving
+   its SD to the workstation reader; leave the ODROID off.
+2. Freshly identify the removable target and run the existing guarded
+   `flash-sd --check` against the accepted image/hash. Do not use `--write`,
+   mount filesystems or run repairs. Keep the identified card connected.
+3. Privileged `/usr/bin/cmp --bytes 2298478592 -- IMAGE TARGET` compares the
+   complete flashed image extent read-only. A mismatch stops the trial for
+   diagnosis; do not reflash over the evidence.
+4. Only after comparison PASS, return the card to the powered-off board,
+   boot, observe HDMI recovery and verify the new full local fingerprint
+   before SSH. Record this as one physical cycle, not a reliability campaign.
+
+The installed comparison command was exercised with regular public test files:
+matching prefix accepted, differing byte and truncated target rejected, inputs
+unchanged. That is command-semantic evidence, not an actual post-cut SD result.
+No power cut or post-cut comparison has occurred yet. The comparison excludes
+the unused card tail and eMMC. Earlier public canaries were removed before
+this trial; it does not test a live canary at the instant of power loss or
+prove secure RAM erasure, complete reboot persistence or offline production
+security. No new image or reflash is needed for this bounded trial.
