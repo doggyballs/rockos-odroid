@@ -194,13 +194,21 @@ ignored: use a client on the same IPv4 subnet. EntropyLab retains its existing
 sandbox and network prohibition. This is **connected development with public
 vectors only**, never whole-device offline certification or a production image.
 
-Only exact SSH commands `status`, `qualify`, `restart`, `stop` and `crash` are
-accepted. There is no shell, PTY, file-transfer, port-forwarding or reboot API.
-Commands enter PID1's original mount/network namespaces before invoking the
-unchanged observer or kiosk service operations. Concurrent commands are refused,
-not queued; do not overlap them. `qualify` observes for 30 seconds and **stops
-the kiosk**. `restart` explicitly starts a new session; `crash` kills the kiosk
-session to exercise cleanup, not the board or management service.
+Only exact SSH commands `status`, `qualify`, `qualify-crash`, `restart`, `stop`
+and `crash` are accepted. There is no shell, PTY, file-transfer, port-forwarding
+or reboot API; command arguments are refused. Commands enter PID1's original
+mount/network namespaces before invoking the shared observer or kiosk service
+operations. Concurrent commands are refused, not queued; do not overlap them.
+`qualify` observes for 30 seconds and **stops the kiosk** normally.
+`qualify-crash` observes for 30 seconds, verifies live browser/process identities
+and public runtime/payload canaries, then SIGKILLs the observed session main.
+It passively checks dependency cleanup, signal result, process disappearance
+and canary/path removal; failed service cleanup is an error even if files
+disappeared. A rescue stop after a failed assessment cannot turn it into PASS.
+Both qualification commands leave the kiosk stopped; `restart` explicitly
+starts a new session. The shorter `crash` command remains a service-lifecycle
+probe, not the instrumented canary/process qualification. Neither crashes the
+board or management service.
 
 The server generates its host key only in guest RAM. On **every boot or service
 restart**, verify its full fingerprint through a trusted local path. In this
@@ -243,13 +251,18 @@ service stop timeouts.
 
 The VM runner uses real SSH, pins the host key from its trusted serial pipe,
 checks authentication/command denials and kiosk lifecycle operations, and invokes
-the unchanged confinement observer. It also stages the actual packaged splash
-files and rejects a failed preparation-unit Result independently of the
+the shared confinement observer in normal and forced-crash modes. It also stages
+the actual packaged splash files and rejects a failed preparation-unit Result
+independently of the
 observer's stopped-state/path checks. Actual Linux VT text and virtio framebuffer
 captures verify the management page, persistence, restart clearing and rejection
-of missing/stale identity. It uses a Debian VM kernel with headless Cage; it
-cannot accept native HDMI/touch, power loss, secure RAM erasure or production
-offline behavior. Keep the accepted normal SD image as
+of missing/stale identity. After positive coverage, a VM-only no-op preparation
+cleanup hook deliberately retains a public payload canary and paths:
+`qualify-crash` must reject that state despite successful service results.
+The fixture confirms the retained bytes independently and restores packaged
+cleanup afterward. It uses a Debian VM kernel with headless Cage; it cannot
+accept native HDMI/touch, power loss, secure RAM erasure or production offline
+behavior. Keep the accepted normal SD image as
 rollback and leave eMMC untouched. See the
 [management evidence](docs/vendor-runtime-smoke.md#ethernet-development-management-p04-auto--2026-11-08).
 

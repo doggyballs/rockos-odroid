@@ -27,7 +27,7 @@ LIMITATIONS = [
     'Management binaries execute on a separate private RAM tmpfs; /run stays noexec',
     'Host private key exists only in guest RAM; verify the full current fingerprint on trusted local HDMI after End Session or serial on every boot/restart',
     'Root/application network prohibition and browser sandbox are unchanged',
-    'qualify runs the bounded public-vector observer and stops the kiosk; restart is explicit',
+    'qualify observes normal cleanup; qualify-crash observes forced-crash canary/process cleanup; both stop the kiosk and restart is explicit',
     'The local-only post-cleanup tty1 page follows the current lease and live daemon identity; unavailable state never supplies a fingerprint',
     'No hardware writes, native display/touch acceptance, secure erasure or production security certification',
 ]
@@ -72,7 +72,7 @@ def payload(directory):
                 'units/rockos-management.service'}
     require(required.issubset(files), 'Incomplete management payload')
     require(files['observer.py'][0] == (BASE / 'scripts/rockos-qualify').read_bytes(),
-            'Observer must be the unchanged existing implementation')
+            'Observer differs from current shared qualification source')
     require(files['controller.py'][0] == (BASE / 'scripts/rockos-management').read_bytes(),
             'Controller differs from current source')
     require(re.fullmatch(rb'ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?\n?',

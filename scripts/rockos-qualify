@@ -22,6 +22,9 @@ PUBLIC = b'RockOS qualification PUBLIC CANARY v1\n'
 FLAGS = ('network_socket_denied', 'host_surfaces_hidden', 'runtime_read_only',
          'no_new_privileges', 'kernel_tunables_write_denied')
 ACTIVE = ('active', 'activating', 'deactivating', 'reloading')
+CRASH_WAIT_SECONDS = 35
+CRASH_CHECKS = ('crash_session_observed', 'crash_canary_roundtrip',
+                'crash_signal_sent', 'crash_signal_observed', 'crash_dependency_cleanup')
 MEMORY_LIMIT = 900 * 1024 * 1024
 STARTUP_MARKER = '/run/rockos-qualification/startup-uptime'
 INITRD_TIMINGS = (
@@ -63,9 +66,11 @@ def command(args, timeout=10):
                           stderr=subprocess.DEVNULL, text=True, timeout=timeout).stdout
 
 
-def properties(unit):
+def properties(unit, timeout=10):
     value = command(['systemctl', 'show', unit,
-                     '--property=ActiveState,ControlGroup,NRestarts,Restart'])
+                     '--property=ActiveState,SubState,ControlGroup,NRestarts,Restart,Result,'
+                     'MainPID,ExecMainPID,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic'],
+                    timeout=timeout)
     return dict(line.split('=', 1) for line in value.splitlines())
 
 
@@ -95,6 +100,13 @@ def write_canary(directory):
     finally:
         os.close(descriptor)
     return path
+
+
+def process_present(pid, identity):
+    try:
+        return capped('/proc/' + str(pid) + '/stat', 8192).rsplit(')', 1)[1].split()[19] == identity
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 def uptime_milliseconds(value):
@@ -153,6 +165,7 @@ class Observer:
         self.interrupted = False
         self.canaries = []
         self.runtime_canary = None
+        self.payload_canary = None
         self.browser_seen = False
         self.inner_seen = False
         self.sampled_max = 0
@@ -163,6 +176,7 @@ class Observer:
         self.started = time.monotonic()
         self.first_browser_ms = None
         self.tracked = set()
+        self.browser_tracked = set()
         self.guest_identified = False
         self.available_min = None
         self.pressure_start = None
@@ -375,6 +389,7 @@ class Observer:
                     if executable != '/usr/lib/chromium/chromium':
                         continue
                     self.browser_seen = True
+                    self.browser_tracked.add((pid, identity))
                     if self.first_browser_ms is None:
                         observed = time.monotonic()
                         self.first_browser_ms = (observed - self.started) * 1000
@@ -442,38 +457,128 @@ class Observer:
         if self.runtime_canary is None and runtime.is_dir():
             self.runtime_canary = write_canary(runtime)
             self.check('session_canary_roundtrip', capped(self.runtime_canary, 128).encode() == PUBLIC)
+        payload = Path('/run/rockos-chromium-payload')
+        if self.payload_canary is None and payload.is_dir():
+            self.payload_canary = write_canary(payload)
+            self.check('payload_canary_roundtrip', capped(self.payload_canary, 128).encode() == PUBLIC)
         return True
+
+    def assess_cleanup(self, states):
+        stopped = all(states.get(unit, {}).get('ActiveState') in ('inactive', 'failed')
+                      for unit in (SESSION, SEAT, PREPARE))
+        self.check('units_stopped', stopped)
+        restart_free = all(states.get(unit, {}).get('Restart') == 'no' and
+                           states.get(unit, {}).get('NRestarts') == '0'
+                           for unit in (SESSION, SEAT, PREPARE))
+        self.check('no_automatic_restart', restart_free)
+        # A failed/timeout stop hook can delete every path before failing.
+        # Neither that nor an inactive-looking failed unit is successful cleanup.
+        dependencies = all(states.get(unit, {}).get('ActiveState') == 'inactive' and
+                           states.get(unit, {}).get('Result') == 'success'
+                           for unit in (SEAT, PREPARE))
+        self.check('dependency_cleanup_success', dependencies)
+        processes = not any(process_present(pid, identity) for pid, identity in self.tracked)
+        self.check('session_processes_gone', processes)
+        paths = not any(os.path.lexists(path) for path in (
+            '/run/rockos-chromium', '/run/rockos-chromium-payload',
+            '/run/rockos-chromium-seat', '/run/rockos-kiosk-owned'))
+        self.check('session_paths_gone', paths)
+        runtime_canary = self.runtime_canary is not None and not os.path.lexists(self.runtime_canary)
+        self.check('session_canary_removed', runtime_canary)
+        payload_canary = self.payload_canary is not None and not os.path.lexists(self.payload_canary)
+        self.check('payload_canary_removed', payload_canary)
+        return stopped and restart_free and dependencies and processes and paths and \
+            runtime_canary and payload_canary
+
+    def wait_for_crash_cleanup(self):
+        # Only observe PID1's dependency teardown. Never issue a stop while
+        # collecting this proof, including when paths have already disappeared.
+        deadline = time.monotonic() + CRASH_WAIT_SECONDS
+        states = {}
+        settled = None
+        while True:
+            for unit in (SESSION, SEAT, PREPARE):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return states, False
+                states[unit] = properties(unit, timeout=min(2, remaining))
+            now = time.monotonic()
+            if all(state['ActiveState'] in ('inactive', 'failed') for state in states.values()):
+                if settled is None:
+                    settled = now
+                # Preserve the normal observer's post-stop restart guard.
+                if now - settled >= 2:
+                    return states, now <= deadline
+            else:
+                settled = None
+            remaining = deadline - now
+            if remaining <= 0:
+                return states, False
+            time.sleep(min(0.5, remaining))
+
+    def crash_cleanup(self):
+        # An exception/interruption during preparation must not turn into a
+        # successful ordinary stop, or claim a crash that we never observed.
+        if (not self.checks.get('observer_not_interrupted') or self.interrupted or
+                self.checks.get('observer_execution') is False):
+            self.check('crash_session_observed', False)
+            return False
+        running = self.sample()
+        state = properties(SESSION)
+        pid = int(state['MainPID'])
+        identity = None
+        if pid > 1:
+            identity = capped('/proc/' + str(pid) + '/stat', 8192).rsplit(')', 1)[1].split()[19]
+        invocation = (state['ExecMainPID'], state['ExecMainStartTimestampMonotonic'])
+        observed = (running and state['ActiveState'] == 'active' and state['SubState'] == 'running' and
+                    state['Restart'] == 'no' and state['NRestarts'] == '0' and
+                    invocation[0] == str(pid) and int(invocation[1]) > 0 and
+                    (pid, identity) in self.tracked and
+                    any(process_present(*browser) for browser in self.browser_tracked))
+        self.check('crash_session_observed', observed)
+        canaries = all(path is not None and capped(path, 128).encode() == PUBLIC
+                       for path in (self.runtime_canary, self.payload_canary))
+        self.check('crash_canary_roundtrip', canaries)
+        if not observed or not canaries or self.interrupted:
+            return False
+        # Kill only the observed service main; KillMode and dependency edges,
+        # not the observer, must remove its children and preparation payload.
+        command(['systemctl', 'kill', '--kill-whom=main', '--signal=SIGKILL', SESSION], timeout=5)
+        self.check('crash_signal_sent', True)
+        states, completed = self.wait_for_crash_cleanup()
+        final = states.get(SESSION, {})
+        signalled = (final.get('Result') == 'signal' and final.get('ExecMainCode') == '2' and
+                     final.get('ExecMainStatus') == '9' and
+                     (final.get('ExecMainPID'), final.get('ExecMainStartTimestampMonotonic')) == invocation)
+        self.check('crash_signal_observed', signalled)
+        cleaned = self.assess_cleanup(states)
+        self.check('crash_dependency_cleanup', completed and cleaned)
+        return signalled and completed and cleaned
 
     def cleanup(self):
         if not self.guest_identified:
-            return
-        command(['systemctl', 'stop', PREPARE], timeout=35)
-        # Wait beyond service stop completion to detect an unintended restart.
-        time.sleep(2)
-        for unit in (SESSION, SEAT, PREPARE):
-            state = properties(unit)
-            self.check('units_stopped', state['ActiveState'] not in ACTIVE)
-            self.check('no_automatic_restart', state['Restart'] == 'no' and int(state['NRestarts']) == 0)
-        survivors = False
-        for pid, identity in self.tracked:
-            try:
-                survivors |= capped('/proc/' + str(pid) + '/stat', 8192).rsplit(')', 1)[1].split()[19] == identity
-            except (FileNotFoundError, ProcessLookupError):
-                pass
-        self.check('session_processes_gone', not survivors)
-        self.check('session_paths_gone', not any(Path(path).exists() for path in (
-            '/run/rockos-chromium', '/run/rockos-chromium-payload',
-            '/run/rockos-chromium-seat', '/run/rockos-kiosk-owned')))
-        self.check('session_canary_removed', self.runtime_canary is not None and
-                   not os.path.lexists(self.runtime_canary))
-        for path in self.canaries:
-            self.check('public_canary_retained_until_cleanup', capped(path, 128).encode() == PUBLIC)
-            path.unlink()
-        self.check('public_canaries_removed', all(not os.path.lexists(path) for path in self.canaries))
+            return True
+        try:
+            if self.args.termination == 'crash':
+                cleaned = self.crash_cleanup()
+            else:
+                command(['systemctl', 'stop', PREPARE], timeout=35)
+                # Wait beyond service stop completion to detect an unintended restart.
+                time.sleep(2)
+                cleaned = self.assess_cleanup({unit: properties(unit) for unit in (SESSION, SEAT, PREPARE)})
+        finally:
+            for path in self.canaries:
+                self.check('public_canary_retained_until_cleanup', capped(path, 128).encode() == PUBLIC)
+                path.unlink()
+            self.check('public_canaries_removed', all(not os.path.lexists(path) for path in self.canaries))
+        return cleaned and self.checks.get('public_canary_retained_until_cleanup', True) and \
+            self.checks['public_canaries_removed']
 
     def run(self):
         self.emit('QUALIFICATION BEGIN environment=' + self.args.environment +
                   ' duration_seconds=' + str(self.args.duration))
+        if self.args.termination == 'crash':
+            self.emit('QUALIFICATION NOTE termination=crash_forced_sigkill')
         self.emit('QUALIFICATION LIMIT session_memory_bytes=' + str(MEMORY_LIMIT))
         self.emit('QUALIFICATION LIMIT sample_interval_milliseconds=500')
         try:
@@ -502,13 +607,24 @@ class Observer:
         except Exception:
             self.check('observer_execution', False)
         finally:
+            cleaned = False
             try:
-                self.cleanup()
+                cleaned = self.cleanup()
             except Exception:
                 self.check('cleanup_execution', False)
-                # A timed-out synchronous request may still be completing in PID1.
-                subprocess.run(['systemctl', '--no-block', 'stop', PREPARE],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if self.args.termination == 'crash':
+                for name in CRASH_CHECKS:
+                    self.checks.setdefault(name, False)
+            if self.guest_identified and not cleaned:
+                # Failure is already recorded. Never re-assess cleanup after
+                # this request or promote a failed passive proof to PASS.
+                self.emit('QUALIFICATION NOTE failed_cleanup_rescue_stop')
+                try:
+                    subprocess.run(['systemctl', '--no-block', 'stop', PREPARE],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except Exception:
+                    self.check('cleanup_rescue_execution', False)
+        self.check('observer_not_interrupted', not self.interrupted)
         self.check('browser_observed', self.browser_seen)
         self.check('inner_report_observed', self.inner_seen)
         self.metric('samples', self.samples)
@@ -557,6 +673,7 @@ class Observer:
                 'RockOS DIAGNOSTIC - PUBLIC VECTORS ONLY',
                 'QUALIFICATION PASS' if passed else 'QUALIFICATION FAIL',
                 'Checks: ' + str(len(self.checks)) + '; failed: ' + str(len(failed)),
+                'Termination: ' + self.args.termination,
                 'Elapsed ms: ' + str(int((time.monotonic() - self.started) * 1000)),
                 'Startup /proc uptime ms: run=' + timing(INITRD_TIMINGS[0]) +
                 '; root=' + timing(INITRD_TIMINGS[1]),
@@ -601,6 +718,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--duration', type=int, default=120)
     parser.add_argument('--environment', choices=('native', 'vm'), default='native')
+    parser.add_argument('--termination', choices=('stop', 'crash'), default='stop')
     args = parser.parse_args()
     if not 30 <= args.duration <= 300:
         parser.error('duration must be 30..300 seconds')

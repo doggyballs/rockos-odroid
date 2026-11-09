@@ -27,7 +27,7 @@ MANAGEMENT = 'rockos-management.service'
 CONSOLE = ROOT / 'console-visible'
 PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
-ACTIONS = ('status', 'qualify', 'restart', 'stop', 'crash')
+ACTIONS = ('status', 'qualify', 'qualify-crash', 'restart', 'stop', 'crash')
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -462,12 +462,14 @@ def command(action):
     require(root_links_down())
     with open(ROOT / 'command.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action == 'qualify':
+        if action in ('qualify', 'qualify-crash'):
             print('MANAGEMENT NOTE connected_development_not_device_offline_certification', flush=True)
             print('MANAGEMENT NOTE qualify_stops_kiosk', flush=True)
+            termination = 'crash' if action == 'qualify-crash' else 'stop'
             result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'observer.py'), '--duration', '30',
-                                     '--environment', config['environment']], env=ENV,
-                                    timeout=150 if config['environment'] == 'vm' else 65)
+                                     '--environment', config['environment'], '--termination', termination], env=ENV,
+                                    timeout=150 if config['environment'] == 'vm' else
+                                    (120 if termination == 'crash' else 65))
             return result.returncode
         if action in ('stop', 'restart'):
             # Ordered session/seat/preparation stop limits are 10 + 10 + 15s.

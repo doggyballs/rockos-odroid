@@ -171,7 +171,7 @@ def main():
             'limitations': ['Connected development only, public vectors only; not whole-device offline certification',
                             'Archive authentication is not independent signer identity authentication',
                             'Ephemeral server key requires operator verification on every boot',
-                            'qualify stops the kiosk; no hardware/HDMI/secure-RAM-erasure acceptance']}
+                            'qualify and qualify-crash stop the kiosk; no hardware/HDMI/secure-RAM-erasure acceptance']}
         put('manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
         # Publication happens only after complete acquisition and closure checking.
         shutil.copytree(output, args.output)

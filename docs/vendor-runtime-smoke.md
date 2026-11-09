@@ -1497,3 +1497,68 @@ reported `PASS` and EntropyLab was visible after restart. This closes flash/
 readback acceptance (operator-reported) and final native HDMI return. No repeat
 flash or qualification was needed. These results do not certify physical power
 loss, secure RAM erasure, whole-device offline operation or production readiness.
+
+#### Instrumented forced-crash persistence candidate — 2026-11-09
+
+P41-CRASH addresses a gap in the accepted native sequence: the short `crash`
+command proved service teardown and recovery, but did not track public canaries
+or observed browser processes across that forced crash. The shared observer now
+supports `--termination crash` (default remains `stop`), exposed only as the
+exact bounded development command `qualify-crash`, without arbitrary arguments.
+
+Before SIGKILL of the observed session main, it freshly verifies live browser/
+PID-start identities and round-trips fixed public canaries in both the session
+runtime and preparation-owned payload. It then passively waits for dependency
+teardown, verifies the same service invocation's signal/9 result, tracked
+process disappearance and path/canary removal. Normal and crash modes both
+require successful inactive preparation/seat units, not merely absent paths.
+A failed-only rescue stop is disclosed after recording failure and cannot
+change that failure to PASS. EntropyLab bytes and native service stop limits
+are unchanged.
+
+Final real ARM64 management VM run:
+`artifacts/management-crash-final-vm-20261109/verdict.json`.
+All95 management/display checks passed, with38 normal observer checks and43
+forced-crash observer checks passing. Stop/restart, short crash, instrumented
+crash, host/client authentication denials, argument/injection denials and actual
+local VT/framebuffer coverage passed; final framebuffer was visually inspected.
+
+The final negative fixture replaced only the VM preparation cleanup hook with
+a successful no-op. Real SSH `qualify-crash` returned exit1 and FAIL, with
+`payload_canary_removed`, `session_paths_gone` and `crash_dependency_cleanup`
+failing. All other40 observer checks passed, including dependency service
+results: successful units alone could not hide retained state. The trusted
+serial fixture independently read the retained public canary, restored packaged
+cleanup, verified paths absent and continued its independent root/network
+monitor. The expected observer failure is recorded separately; it is not
+reported as an observer PASS.
+
+The first expanded run completed the functional and rejection checks but lost
+its final monitor heartbeat. The shared fixture used a one-shot service with
+a900-second startup deadline; deadline expiry is the inferred cause, not a
+captured service Result. The management-only fixture now uses Type=exec with
+a1800-second runtime bound, leaving disconnected/native units unchanged.
+The full rerun passed in1033.97 seconds. Initial evidence remains in
+`artifacts/management-crash-vm-20261109/`.
+
+Candidate `/dev/shm/rockos-m1s-management-crash-20261109.img`,
+SHA-256 `884e441da15d0e9227622980e69008529b680ccf40380c61a9f3f238f74e2018`,
+is2298478592 bytes. Construction/filesystem checks passed, immutable root and
+firmware prefix are byte-identical, and kernel/DTB/boot scripts are unchanged.
+Payload manifest SHA-256:
+`e0917e23cd80818ceb48df2a5aab074083e916ffd2882d98248ec78682703b15`.
+The image manifest is preserved at
+`artifacts/rockos-m1s-management-crash-20261109.img.json`.
+
+The new full candidate is RAM-staged, not durably archived. Host root had about
+219MiB free, less than the accepted management archive's246MiB; the accepted
+management and normal rollback archives were retained rather than retired.
+Only the redundant raw RAM copy of the accepted management image was removed
+for build space. Do not reboot the workstation before flashing or preserving
+the new candidate.
+
+The running accepted board was untouched. Native instrumented-crash acceptance
+requires a coordinated SD replacement, guarded flash/readback and a fresh local
+HDMI fingerprint match before SSH. The VM evidence does not close native
+instrumented-crash, reboot/power-loss persistence, secure-erasure or production
+offline gates. No eMMC write or arbitrary remote update API was introduced.

@@ -26,7 +26,7 @@ SHARED = IMAGE.SHARED
 require = VM.require
 
 # Independent trusted-serial monitor, running in PID1's namespaces, not over SSH.
-# The unchanged shared observer is invoked through the real remote qualify command.
+# The shared observer is invoked through the real remote qualification commands.
 WATCHDOG = r'''import os
 import base64
 import fcntl
@@ -37,6 +37,15 @@ import termios
 from pathlib import Path
 import time
 import subprocess
+
+UNITS = ('rockos-kiosk-session.service', 'rockos-kiosk-seat.service',
+         'rockos-kiosk-prepare.service')
+STATE = tuple(Path(path) for path in ('/run/rockos-chromium',
+                                    '/run/rockos-chromium-payload',
+                                    '/run/rockos-chromium-seat', '/run/rockos-kiosk-owned'))
+PAYLOAD_CANARY = STATE[1] / 'rockos-qualification-public-canary-v1'
+FAULT_DROPIN = Path('/run/systemd/system/rockos-kiosk-prepare.service.d/zz-retain-cleanup.conf')
+FAULT_REQUESTS = {'retain-cleanup-install', 'retain-cleanup-observed', 'retain-cleanup-restore'}
 
 def check(ok):
     if not ok:
@@ -102,6 +111,41 @@ def display_record(label):
                             'console', 'refresh'], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=15, check=True)
 
+def cleanup_fault(label, stage):
+    # This control channel exists only in this RAM-only VM serial fixture.
+    # A successful no-op isolates missing cleanup from service Result failures.
+    states = subprocess.check_output(
+        ['systemctl', 'show', *UNITS, '--property=ActiveState', '--value'],
+        timeout=10).split()
+    check(len(states) == len(UNITS) and all(state in (b'inactive', b'failed') for state in states))
+    if label == 'retain-cleanup-install':
+        check(stage is None and displayed == labels and not any(os.path.lexists(path) for path in STATE))
+        with FAULT_DROPIN.open('x') as stream:
+            stream.write('[Service]\nExecStopPost=\nExecStopPost=/bin/true\n')
+        subprocess.run(['systemctl', 'daemon-reload'], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20, check=True)
+    elif label == 'retain-cleanup-observed':
+        check(stage == 'retain-cleanup-install')
+        check(not os.path.lexists(STATE[0]) and all(os.path.lexists(path) for path in STATE[1:]))
+        check(PAYLOAD_CANARY.read_bytes() == b'RockOS qualification PUBLIC CANARY v1\n')
+        results = subprocess.check_output(
+            ['systemctl', 'show', *UNITS[1:], '--property=Result', '--value'], timeout=10).split()
+        check(results == [b'success', b'success'])
+    else:
+        check(label == 'retain-cleanup-restore' and stage == 'retain-cleanup-observed')
+        FAULT_DROPIN.unlink()
+        subprocess.run(['systemctl', 'daemon-reload'], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20, check=True)
+        subprocess.run(['systemctl', 'stop', *UNITS], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=45, check=True)
+        # Already-inactive preparation does not re-run ExecStopPost. Discard
+        # only its fixed public VM fixture paths via the packaged cleanup.
+        subprocess.run(['/usr/libexec/rockos-kiosk', 'cleanup'], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20, check=True)
+        check(not any(os.path.lexists(path) for path in STATE) and not os.path.lexists(PAYLOAD_CANARY))
+    print('MANAGEMENT VM FAULT ' + label + ' PASS', flush=True)
+    return label
+
 try:
     check(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
     check(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
@@ -115,6 +159,8 @@ try:
     labels = {'active-initial', 'active-qualified', 'active-restarted', 'active-crashed',
               'stopped-explicit', 'stopped-persistent', 'stopped-final',
               'unavailable-missing', 'unavailable-stale'}
+    displayed = set()
+    fault_stage = None
     for tick in range(880):
         check({p.name for p in Path('/sys/class/net').iterdir()} == {'lo'})
         for name in ('tcp', 'tcp6', 'udp', 'udp6'):
@@ -148,8 +194,13 @@ try:
         while b'\n' in pending:
             request, pending = pending.split(b'\n', 1)
             label = request.decode('ascii')
-            check(label in labels)
-            display_record(label)
+            check(label in labels or label in FAULT_REQUESTS)
+            if label in FAULT_REQUESTS:
+                fault_stage = cleanup_fault(label, fault_stage)
+            else:
+                check(fault_stage is None and label not in displayed)
+                display_record(label)
+                displayed.add(label)
         print('MANAGEMENT VM HEARTBEAT ' + str(tick), flush=True)
         time.sleep(1)
     raise RuntimeError('monitor deadline')
@@ -168,6 +219,7 @@ class Serial:
         self.failed = False
         self.records = []
         self.displays = {}
+        self.faults = set()
         self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
 
@@ -207,6 +259,11 @@ class Serial:
                         self.displays[label] = record
                     except (ValueError, KeyError, TypeError, RuntimeError):
                         self.failed = True
+                elif re.fullmatch(r'MANAGEMENT VM FAULT retain-cleanup-(?:install|observed|restore) PASS', line):
+                    label = line.split()[3]
+                    if label in self.faults:
+                        self.failed = True
+                    self.faults.add(label)
                 elif line == 'MANAGEMENT VM FAIL' or line.startswith('VM INIT FAIL '):
                     self.failed = True
                     if len(line) < 256 and VM.PROTOCOL.fullmatch(line):
@@ -262,7 +319,7 @@ def management_files(image_fd, manifest, work):
                 'Packaged payload mode/hash mismatch')
     require(set(files) == expected, 'Unlisted payload member')
     require(files['observer.py'][0] == (BASE / 'scripts/rockos-qualify').read_bytes(),
-            'Packaged observer differs from unchanged shared observer')
+            'Packaged observer differs from shared observer')
     require(json.loads(files['runtime.json'][0]) ==
             {'schema_version': 1, 'environment': 'native', 'interface': 'eth0'}, 'Wrong runtime identity')
     require(hashlib.sha256(next(body for name, body, _, _ in records if name == 'init')).hexdigest()
@@ -367,6 +424,22 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
         require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
         return result.stdout.decode('ascii')
 
+    def observe(command, record_key):
+        report['stage'] = 'ssh-' + command
+        result = ssh_command(port, client, known, command)
+        require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
+        accepted = [line for line in result.stdout.decode('ascii').splitlines()
+                    if len(line) <= 256 and VM.PROTOCOL.fullmatch(line)]
+        report[record_key] = accepted
+        return result, accepted
+
+    def fault(label):
+        report['stage'] = label
+        process.stdin.write((label + '\n').encode('ascii'))
+        process.stdin.flush()
+        serial.wait(lambda: label in serial.faults, process, timeout=90)
+        check(label, label in serial.faults)
+
     def status():
         value = json.loads(allowed('status'))
         check('status-connected-development', value.get('mode') == 'connected-development')
@@ -440,6 +513,10 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
           (b'Host key verification failed' in result.stderr or b'HOST IDENTIFICATION HAS CHANGED' in result.stderr))
     for name, command in (('shell', None), ('arbitrary-command', 'id'), ('command-injection', 'status; id'),
                           ('reboot', 'reboot'), ('scp', 'scp -t /tmp/test'),
+                          ('qualify-crash-arguments', 'qualify-crash --duration 1'),
+                          ('qualify-crash-termination', 'qualify-crash --termination stop'),
+                          ('qualify-crash-environment', 'qualify-crash --environment native'),
+                          ('qualify-crash-injection', 'qualify-crash; id'),
                           ('local-console', 'console'), ('local-console-clear', 'console clear'),
                           ('local-console-refresh', 'console refresh')):
         result = ssh_command(port, client, known, command)
@@ -458,18 +535,16 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
                          ('-o', 'ExitOnForwardFailure=yes', '-R', '0:127.0.0.1:22'))
     check('remote-forward-denied', result.returncode != 0 and b'forwarding failed' in result.stderr)
     # Destructive kiosk operations are deliberately sequential; never overlap qualification.
-    result = ssh_command(port, client, known, 'qualify')
-    require(len(result.stdout) <= 128 * 1024, 'Remote response exceeds bound')
-    qualification = result.stdout.decode('ascii').splitlines()
-    accepted = [line for line in qualification if len(line) <= 256 and VM.PROTOCOL.fullmatch(line)]
-    report['observer_records'] = accepted
+    result, accepted = observe('qualify', 'observer_records')
     check('allowed-qualify', result.returncode == 0)
     required = {'QUALIFICATION PASS', 'QUALIFICATION END',
                 'QUALIFICATION BEGIN environment=vm duration_seconds=30'}
     required.update('QUALIFICATION CHECK ' + name + ' PASS' for name in (
         'browser_observed', 'inner_confinement', 'inner_host_surfaces_hidden', 'inner_runtime_read_only',
-        'session_paths_gone', 'root_read_only', 'root_write_denied', 'volatile_tmpfs'))
-    check('unchanged-observer-confinement', required.issubset(accepted)
+        'session_paths_gone', 'session_processes_gone', 'session_canary_removed',
+        'payload_canary_roundtrip', 'payload_canary_removed', 'dependency_cleanup_success',
+        'root_read_only', 'root_write_denied', 'volatile_tmpfs'))
+    check('normal-observer-confinement', required.issubset(accepted)
           and not any(line.endswith('FAIL') for line in accepted))
     report['qualification_stops_kiosk'] = True
     kiosk_state('qualify-stopped-kiosk', False)
@@ -492,6 +567,17 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
     allowed('restart')
     kiosk_state('restart-after-crash-active', True)
     display('active-crashed')
+    crash_checks = ('crash_session_observed', 'crash_canary_roundtrip', 'crash_signal_sent',
+                    'crash_signal_observed', 'crash_dependency_cleanup')
+    crash_required = required | {'QUALIFICATION NOTE termination=crash_forced_sigkill'}
+    crash_required.update('QUALIFICATION CHECK ' + name + ' PASS' for name in crash_checks)
+    result, accepted = observe('qualify-crash', 'crash_observer_records')
+    check('allowed-qualify-crash', result.returncode == 0)
+    check('crash-observer-cleanup', crash_required.issubset(accepted)
+          and not any(line.endswith('FAIL') for line in accepted))
+    kiosk_state('qualify-crash-stopped-kiosk', False)
+    allowed('restart')
+    kiosk_state('restart-after-qualify-crash-active', True)
     allowed('stop')
     kiosk_state('final-stop-cleanup', False)
     display('stopped-final', stopped=True)
@@ -501,6 +587,31 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
     serial.wait(lambda: serial.heartbeat > previous, process, timeout=15)
     check('independent-root-network-monitor', not serial.failed and serial.heartbeat > previous)
     check('packaged-preparation', 'VM CHECK packaged-preparation PASS' in serial.records)
+
+    # Deliberately break only the final VM run, after all positive lifecycle,
+    # local-console guard and actual framebuffer evidence has been captured.
+    fault('retain-cleanup-install')
+    allowed('restart')
+    kiosk_state('retained-cleanup-kiosk-active', True)
+    result, accepted = observe('qualify-crash', 'expected_negative_observer_records')
+    negative = report['expected_negative'] = {
+        'scenario': 'vm-only-preparation-cleanup-retained', 'expected_observer_verdict': 'FAIL',
+        'ssh_exit_status': result.returncode, 'rejection_confirmed': False}
+    check('retained-cleanup-command-failed', result.returncode != 0 and result.returncode != 255)
+    failures = {'session_paths_gone', 'payload_canary_removed', 'crash_dependency_cleanup'}
+    negative_required = (crash_required - {'QUALIFICATION PASS'} -
+                         {'QUALIFICATION CHECK ' + name + ' PASS' for name in failures})
+    negative_required.update('QUALIFICATION CHECK ' + name + ' FAIL' for name in failures)
+    negative_required.add('QUALIFICATION FAIL')
+    check('retained-cleanup-observer-rejected', negative_required.issubset(accepted)
+          and 'QUALIFICATION PASS' not in accepted)
+    fault('retain-cleanup-observed')
+    fault('retain-cleanup-restore')
+    kiosk_state('retained-cleanup-fixture-stopped', False)
+    previous = serial.heartbeat
+    serial.wait(lambda: serial.heartbeat > previous, process, timeout=15)
+    check('retained-cleanup-root-monitor-survived', not serial.failed and serial.heartbeat > previous)
+    negative['rejection_confirmed'] = True
 
 
 def main():
@@ -540,8 +651,9 @@ def main():
                   'overrides': VM.OVERRIDES[:11] + [
                       'One QEMU ARM64 TCG boot with user networking; only host loopback SSH port is forwarded',
                       'Image management payload/unit reused; RAM-only test client public key and environment=vm replace native values',
-                      'Independent trusted-serial watchdog continuously checks root network and /run noexec',
-                      'Remote qualify invokes unchanged observer in PID1 network namespace and stops kiosk',
+                      'Independent trusted-serial watchdog continuously checks root network and /run noexec; Type=exec with 1800s runtime bound replaces the shared one-shot startup deadline',
+                      'Remote qualify and qualify-crash invoke the shared observer in PID1 network namespace; crash sends fixed SIGKILL after public canary/process observations',
+                      'After positive lifecycle/display coverage only, trusted serial installs a RAM-only preparation ExecStopPost=/bin/true fault; real qualify-crash must reject retained public canary/paths, then packaged cleanup restores the fixture',
                       'Modern virtio-gpu with kernel dependency closure drives actual Linux tty1 framebuffer; QMP retains PPM scanout',
                       'Cage remains headless: VT page evidence is not EntropyLab GUI or native HDMI evidence'],
                   'display_scope': 'Actual Linux VT text and virtio framebuffer, not native HDMI or headless Cage UI',
@@ -568,6 +680,11 @@ def main():
                 files['authorized_keys'] = ((' '.join(public[:2]) + '\n').encode(), stat.S_IFREG | 0o600)
                 files['runtime.json'] = (b'{"schema_version":1,"environment":"vm","interface":"eth0"}\n', stat.S_IFREG | 0o600)
                 seed = {'seed/run/' + name: item for name, item in IMAGE.ram_seed(files).items()}
+                # Unlike the disconnected one-shot fixture, this watchdog stays
+                # alive throughout multiple host-driven qualification sessions.
+                seed['seed/run/systemd/system/rockos-vm-qualification.service.d/management.conf'] = (
+                    b'[Service]\nType=exec\nTimeoutStartSec=30\nRuntimeMaxSec=1800\n',
+                    stat.S_IFREG | 0o644)
                 native = {name: (body, mode) for name, body, mode, _ in
                           SHARED['unpack_initrd']((work / 'native-initrd.img').read_bytes())}
                 for name, destination in (
