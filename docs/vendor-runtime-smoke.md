@@ -1562,3 +1562,35 @@ requires a coordinated SD replacement, guarded flash/readback and a fresh local
 HDMI fingerprint match before SSH. The VM evidence does not close native
 instrumented-crash, reboot/power-loss persistence, secure-erasure or production
 offline gates. No eMMC write or arbitrary remote update API was introduced.
+
+#### Native instrumented crash qualification — 2026-11-09
+
+Operator reported guarded flash/readback `PASS` for the instrumented-crash
+candidate above. Physical HDMI photo `paste-20261109-131636-65104706.jpg`
+provided this boot's complete public fingerprint. It matched the scanned
+Ed25519 public key before strict known-host pinning and authenticated SSH.
+Initial native status showed all kiosk services inactive after End Session.
+
+Restart followed by native `qualify-crash` passed all43 checks. The observer
+verified live browser/process identities and both public canary roundtrips,
+sent SIGKILL to the session main, confirmed the signal result, and passively
+verified successful dependency cleanup, absent tracked processes/runtime paths
+and removal of both runtime and preparation-owned payload canaries. No rescue
+stop was needed. Subsequent status independently showed preparation/seat
+inactive and session failed, the expected intentional SIGKILL outcome.
+
+Crash qualification observed48 samples over34954ms, sampled session maximum
+284741632 bytes, CPU19616775 microseconds and minimum available system memory
+1653456896 bytes. After explicit restart, normal native qualification passed
+all38 checks over33834ms/47 samples; sampled maximum282091520 bytes,
+CPU19422128 microseconds and minimum available memory1654505472 bytes.
+Kernel memory peak, memory-pressure metrics and initrd timing markers remained
+unavailable; these are not cold-boot/UI latency measurements.
+
+Final restart and authenticated status reported all three kiosk services active,
+isolated management and root links down. EntropyLab's measured HTML hash remained
+the existing pin. The kiosk was left running; final visible HDMI return awaits
+operator confirmation. Logs/verdict:
+`artifacts/management-crash-native-20261109/`.
+Physical power loss, reboot persistence, secure RAM erasure and production
+offline certification remain open. eMMC and application bytes were not changed.
