@@ -1636,3 +1636,34 @@ the unused card tail and eMMC. Earlier public canaries were removed before
 this trial; it does not test a live canary at the instant of power loss or
 prove secure RAM erasure, complete reboot persistence or offline production
 security. No new image or reflash is needed for this bounded trial.
+
+#### P45-POWER-01 image integrity and recovered boot — 2026-11-09
+
+Following the coordinated power-cut/card-reader handoff, fresh removable-target
+identification and guarded source-image/metadata checks passed. Raw-device read
+permission required operator-local sudo; the operator explicitly reported
+`PASS` from the read-only comparison of the complete2298478592-byte flashed
+image extent with the accepted image. This is operator-reported comparison
+evidence, not an agent-captured device read. No reflash, mount or repair occurred.
+
+The operator returned the card to the board and supplied physical HDMI photo
+`paste-20261109-230713-89160778.jpg` of the recovered local management page.
+Its entire new fingerprint matched the scanned public key before dedicated
+strict host-key pinning and SSH authentication. Initial native status showed
+the kiosk stopped after End Session, isolated management and root links down.
+
+Explicit restart and normal post-boot qualification passed38/38 checks over
+33975ms/47 samples. Sampled session maximum was284033024 bytes, CPU19423804
+microseconds and minimum available system memory1653293056 bytes. Read-only
+root, application confinement, both public canary lifecycles, process/path
+cleanup and successful dependency results passed. Kernel memory peak,
+memory-pressure metrics and initrd timing markers remained unavailable.
+No further forced crash was injected.
+
+Final restart/status reported all three kiosk services active; the kiosk was
+left running. Final visible EntropyLab return still awaits operator confirmation.
+Evidence: `artifacts/power-loss-integrity-20261109/recovery/`.
+This is one coordinated physical cycle with image-integrity and automated
+recovery evidence, not a reliability campaign. Unused card tail, eMMC and a
+live canary at the instant of power loss were not tested; full reboot
+persistence, secure RAM erasure and production offline gates remain open.
