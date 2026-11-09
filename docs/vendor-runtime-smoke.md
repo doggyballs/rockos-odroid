@@ -1462,3 +1462,36 @@ could not hold both development management archives. Only after verification
 of the replacement archive, the superseded stopfix archive was retired; its
 manifest and evidence remain. Accepted normal prototype-splash/trim3 rollback
 archives and eMMC remain untouched.
+
+#### Native local trust and crash recovery — 2026-11-09
+
+Fresh reader identification and the guarded image/target preflight passed.
+Privileged writing required operator-local sudo authentication; no automatic
+write was performed. The operator then supplied physical HDMI photo
+`paste-20261109-040740-8d0af77e.jpg`, showing the stopped management page,
+readable current address, full fingerprint and development warning. Flash
+readback output was not supplied: this proves the new local page booted, not
+independent byte-for-byte identity of the installed image.
+
+The complete photographed local fingerprint matched the SHA256 fingerprint
+computed from the scanned Ed25519 public key before authentication. A dedicated
+RAM known-hosts file pinned that key; SSH used strict checking, the dedicated
+client identity and no fallback host database. Initial native status reported
+all kiosk units inactive, management isolated and root links down.
+
+Authenticated restart, unchanged30-second qualification, restart, forced crash
+and restart-after-crash all succeeded. Qualification passed35 checks over
+33.807s/47 samples: sampled session maximum283254784 bytes, CPU19239246
+microseconds and minimum system available memory1653010432 bytes. Kernel
+memory peak and initrd timing markers were unavailable, not inferred.
+Public canary lifecycle, removed paths/processes, read-only root and application
+network confinement all passed.
+
+Crash returned successfully with preparation/seat inactive and session failed,
+the expected SIGKILL result; independent subsequent status agreed. Restart
+restored all three services active, and final authenticated status confirmed
+that state with management isolated and root links down. The kiosk was left
+running. Logs and verdict: `artifacts/management-console-native-20261109/`.
+Final post-restart HDMI appearance still needs operator confirmation. These
+results do not certify physical power loss, secure RAM erasure, whole-device
+offline operation or production readiness.
