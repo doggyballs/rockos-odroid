@@ -1492,6 +1492,8 @@ the expected SIGKILL result; independent subsequent status agreed. Restart
 restored all three services active, and final authenticated status confirmed
 that state with management isolated and root links down. The kiosk was left
 running. Logs and verdict: `artifacts/management-console-native-20261109/`.
-Final post-restart HDMI appearance still needs operator confirmation. These
-results do not certify physical power loss, secure RAM erasure, whole-device
-offline operation or production readiness.
+The operator subsequently explicitly confirmed that the guarded flashing command
+reported `PASS` and EntropyLab was visible after restart. This closes flash/
+readback acceptance (operator-reported) and final native HDMI return. No repeat
+flash or qualification was needed. These results do not certify physical power
+loss, secure RAM erasure, whole-device offline operation or production readiness.
