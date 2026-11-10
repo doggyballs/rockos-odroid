@@ -26,6 +26,12 @@ Do not use `--gpg skip` or an old local key fixture to bypass this blocker.
 Changing the signer/trust policy requires an explicit decision supported by
 independent authentication; application bytes and pins remain unchanged.
 
+**Operator decision, 2026-11-10 (PLAN.md D14):** retain the current policy and
+await acceptable upstream replacement signing evidence. This release remains
+rejected for production; public-data development may continue. No required
+signer is removed, and the independently reproduced application or verified
+CI attestation is not substituted for acceptable signer authentication.
+
 
 ```sh
 python3 scripts/fetch_entropylab.py --gpg required
