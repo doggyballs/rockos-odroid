@@ -1008,6 +1008,7 @@ HOST=/home/agent/doggyballs/RockOS-Pi/buildroot-m1s-lite/output/host
 export PATH="$BASE/artifacts/kernel-reconstruction/tools/bin:$PATH"
 export ARCH=arm64 CROSS_COMPILE="$HOST/bin/aarch64-buildroot-linux-gnu-"
 export PKG_CONFIG_LIBDIR="$HOST/lib/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR=/
 mkdir "$OUT"
 # Apply once to a fresh extraction of the pinned archive:
 patch -d "$SRC" -p1 < "$BASE/config/kernel-trim1-source.patch"
@@ -1879,3 +1880,115 @@ trustworthiness of workflow-controlled predicate claims, present ownership of
 repository names, code safety or release-signing-key identity. PGP revocation,
 independent acceptable-key authentication and explicit release trust policy
 remain separate blockers. No board or production-policy changes.
+
+#### Firmware payload mapping and full application reproduction — 2026-11-10
+
+Host-only follow-through retained in `artifacts/provenance-audit-20261110/`:
+
+- `firmware-component-map.json`: the pinned M1S configuration selects
+  `RK3568-ODROIDM1S.ini` and `RK3568TRUST.ini`. Captured DDR exactly matches
+  `rk3566_ddr_1056MHz_v1.18.bin`; all six ATF payloads match the nonempty
+  `PT_LOAD` segments of `rk3568_bl31_v1.44.elf`, including load addresses;
+  OP-TEE matches the complete `rk3568_bl32_v2.11.bin`. This accounts for
+  769,999 bytes against pinned rkbin inputs. All nine FIT payload hashes,
+  RKNS header and both IDB image hashes validate. The only remaining
+  nonzero unassigned region is a CRC-valid 128KiB mutable U-Boot environment;
+  its values were not emitted. Remaining regions are zero fill.
+- SPL, U-Boot and the FIT DTB still lack source-build correspondence.
+  `firmware-compiler-string-evidence.json` identifies the captured U-Boot's
+  GCC11.3.1 dated20220604/revision
+  `591c0f4b92548e3ae2e8173f4f93984b1c7f62bb` and
+  Linaro Binutils2022.06/ld2.37.20220122. Compiler strings do not establish
+  the exact toolchain archive, historical configuration, local patches or
+  packing invocation. The pinned binary matches do not establish the
+  DDR/ATF/OP-TEE source builds or component-specific redistribution clearance.
+- `application-dependency-audit.json`: pinned complete source archive and
+  73 verified dependency archives: ten platform-applicable npm inputs plus
+  63 Cargo-lock crates. Full Git history supplies the upstream build-footer
+  identity; an archive alone is insufficient for this upstream recipe.
+- `application-html-rebuild.json` first reproduced the pinned HTML using
+  committed WASM. Then the original upstream WASM build script rebuilt all
+  three modules offline with Rust1.95.0 and authenticated Ubuntu-snapshot
+  clang18.1.3. Every WASM binary and generated JS module matched its committed
+  counterpart. A subsequent HTML build from those rebuilt modules matched
+  the complete 6,910,148-byte release:
+  `bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d`.
+  Evidence: `application-full-source-rebuild.json` and
+  `wasm-toolchain-preflight.json`. This is an independent source-to-artifact
+  reproduction, not a compiler bootstrap, canonical OCI filesystem
+  reproduction, browser qualification, code-safety assessment or signer
+  trust decision. Upstream application bytes were not patched.
+- `application-notice-coverage.json` and `application-notice-integrity.json`:
+  six shipped npm packages, four development/build npm packages and all
+  63 Rust crates accounted for in external notice evidence; 907 retained
+  file entries passed size/hash checks. The author-specific `hex_lit 0.1.1`
+  notice remains unavailable; the LifeHash reference does not prove the
+  original adaptation base; root-license/package-metadata disagreement and
+  production notice packaging remain unresolved. No missing year or
+  copyright grant was invented; this is not legal clearance.
+
+The source rebuild supersedes the earlier unverified-reproduction limitation,
+and exact payload mapping supersedes the earlier unmapped DDR/ATF/OP-TEE
+limitation. Neither changes the PGP revocation blocker or production status.
+The running board, accepted image, SD, eMMC and application are unchanged.
+
+#### Clean trim3 kernel rebuild and historical metadata — 2026-11-10
+
+Extracted the pinned Hardkernel source into a new workspace, applied the
+existing compatibility patch, merged the captured configuration plus all
+three trim fragments, and built `Image modules` with the retained GCC15.3.0
+toolchain. The resolved configuration matches SHA-256
+`3e8a539b845b046c2eedaa6804f7b124ce1ff4f4db1730d379d03e78d1a77237`.
+An initial host-tool failure exposed Buildroot pkg-config applying its target
+sysroot to host YAML paths; explicitly setting `PKG_CONFIG_SYSROOT_DIR=/`
+fixes host dependency resolution without changing target configuration or
+installing packages. The failed build log is retained.
+
+The fresh build produced all1,575 modules byte-identical to their historical
+build-tree counterparts. Its20,193,288-byte Image initially differed:
+`fea6b0d32979d9f0b76aa7891abb21f49689ee027d28e17d02468f6173321bbd`.
+Comparison found6,248 matching objects and only four differing target objects
+before the combined link object: two Mali metadata consumers, MPP service
+version metadata and default initramfs data. Additional differing host-tool
+objects are not part of the target Image.
+
+The historical incremental build retained several independent metadata clocks:
+
+- Kernel identity: version3, `Sun Nov 8 05:06:38 UTC 2026`, user `agent`,
+  host `agent-vm`.
+- Mali generated build information: `Sat Nov  7 02:46:59 PM UTC 2026`.
+  Passed the exact observed historical `VERSION_STRINGS` through the existing
+  Kbuild variable and regenerated its C source.
+- Mali C `__DATE__`/`__TIME__`:2026-11-08 04:53:54 UTC, pinned through
+  `SOURCE_DATE_EPOCH` while recompiling its source.
+- Default embedded initramfs: epoch1794062281. Reran the original
+  `usr/gen_initramfs.sh` with that `KBUILD_BUILD_TIMESTAMP`; complete generated
+  CPIO bytes match. No historical CPIO or object was copied into the build.
+- MPP: the historical missing-VCS fallback. `GIT_CEILING_DIRECTORIES` isolates
+  the extracted source/output from the enclosing RockOS repository; otherwise
+  its vendor Makefile sees a successful empty path-specific Git log instead
+  of the missing-VCS string.
+
+After those explicit metadata pins, source recompilation and relinking produced
+the exact accepted Image:
+`eb2e5afe9ddc20df67ac68506af6b342c799f3508eb1020721e986c7aca8f902`.
+All1,575 modules remained unchanged and matching. This is fresh-source
+reproduction with recorded historical metadata, not a claim that the original
+recipe is reproducible without those inputs. No historical compiled objects
+were reused; no image installation, boot or compiler bootstrap was performed.
+
+Evidence under `artifacts/provenance-audit-20261110/`:
+`kernel-clean-rebuild.json`, `kernel-historical-output-hashes.json`,
+`kernel-object-comparison.json`, vendor/initramfs metadata comparisons,
+`kernel-metadata-controlled-rebuild.json`, build logs and the two
+`rebuild-kernel*.py` reproduction commands. This closes the trim3
+source-to-kernel/module reproduction gap, not reconstruction of the original
+vendor kernel, captured DTB/firmware source correspondence or release approval.
+
+Workspace was funded by losslessly compressing three historical raw images.
+Each archive passed complete decompression, expected size/SHA-256 and
+byte-for-byte comparison, then was synced before its redundant raw copy was
+removed. All three versions remain as `.img.xz`; net logical space reclaimed
+6,015,385,104 bytes. `historical-image-retention.json` records exact identities.
+The accepted crash archive, eMMC backup and all other rollback versions were
+untouched.
