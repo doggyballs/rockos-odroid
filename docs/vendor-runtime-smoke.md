@@ -1992,3 +1992,53 @@ removed. All three versions remain as `.img.xz`; net logical space reclaimed
 6,015,385,104 bytes. `historical-image-retention.json` records exact identities.
 The accepted crash archive, eMMC backup and all other rollback versions were
 untouched.
+
+#### Kernel DTB and clean-checkout image reproduction — 2026-11-10
+
+The original unmodified `rk3566-odroid-m1s.dts` from pinned Hardkernel commit
+`72b282f7564db3b9436944b307b340fc2333a88e` compiled to the exact accepted
+163,677-byte kernel DTB:
+`869094bdb00ffb13278d2788a9c0e4c2d8493be575eaf10c9c48e393a64451e4`.
+The actual compiler command and all24 source dependencies/hashes are retained
+in `kernel-dtb-compiler-command.txt` and `kernel-dtb-source-inputs.json`;
+result/log: `kernel-dtb-rebuild.json`, `kernel-dtb-build.log`.
+This closes captured **kernel** DTB source correspondence. The separate
+14,500-byte U-Boot FIT DTB remains unattributed to a reproduced source build.
+Source license declarations are recorded, not blanket redistribution approval.
+
+Created an independent clean checkout at
+`46f46c43ed5f6b7ef1ed899d4708bbe053b7d444`, with a fresh output directory.
+The unchanged `build-sd-management` consumed the retained pinned versioned
+splash image and exact management payload. The initial successful result
+already matched all five boot files, generated initramfs, immutable rootfs
+and prefix, but the whole-image hash differed:
+`dcbfc35d55eef019c128f283c1c21d55d657badd4868b5d0cd4e1fc709a3c41c`.
+Only15 bytes differed in the128MiB ext2 boot filesystem: its write timestamp
+and the initramfs inode's access/change/modification/creation timestamps.
+
+Repeated the unchanged builder with `E2FSPROGS_FAKE_TIME=1794201385`, the
+observed historical timestamp. The complete2,298,478,592-byte image matched
+the accepted SHA-256
+`884e441da15d0e9227622980e69008529b680ccf40380c61a9f3f238f74e2018`.
+A subsequent complete decompressed-archive byte comparison also passed.
+Source/derived filesystem checks, source identities and immutable-region
+checks passed through the actual builder. No accepted file was rewritten.
+
+Initial disk-backed construction timed out without publishing an image;
+a concurrent DTB compiler probe was observed waiting in `rq_qos_wait`.
+Retained those failures rather than claiming success. Verified the durable
+accepted archive against its redundant RAM raw/compressed copies before
+removing only those duplicates, then used bounded fresh RAM staging.
+The DTB retry completed in2.05s, and image builds in13.04s and11.32s.
+This recovery changed host workspace storage, not source/configuration or
+appliance policy.
+
+Evidence under `artifacts/provenance-audit-20261110/`:
+`image-rebuild-verification.json`, exact input/environment records, initial
+and final image manifests, timestamp comparison and build logs;
+`verified-ram-image-reclamation.json` records preserved archive identity.
+This proves the final accepted management-image derivation from retained
+pinned inputs, not a fresh Debian bootstrap or rebuilding distro binaries
+from source. It does not resolve revoked-signing-key trust, firmware
+source/licensing gaps, production policy or untested hardware scenarios.
+No board access, reflash, application change or new native acceptance claim.
