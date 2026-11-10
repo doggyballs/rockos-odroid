@@ -1667,3 +1667,58 @@ This is one coordinated physical cycle with image-integrity and automated
 recovery evidence, not a reliability campaign. Unused card tail, eMMC and a
 live canary at the instant of power loss were not tested; full reboot
 persistence, secure RAM erasure and production offline gates remain open.
+
+2026-11-10 operator confirmation: EntropyLab is visibly restored after the final
+recovery check. P45-POWER-01 is accepted within the single-cycle image-integrity
+and recovery scope above. No repeat crash test, card swap or reflash is needed
+for that acceptance; broader persistence and production limitations remain.
+
+#### P25-AUDIT-01 accepted-build provenance inventory — 2026-11-10
+
+Host-only investigation of accepted image
+`884e441da15d0e9227622980e69008529b680ccf40380c61a9f3f238f74e2018`;
+no board, application, SD or eMMC changes.
+Evidence: `artifacts/provenance-audit-20261110/`.
+
+- The pinned runtime tar matched SHA-256
+  `11a0405ccc8c1e555cb6fb7a1eab77ced0f1d63a4c39041769e636b29315e6a2`.
+  Its 297 package records map to194 direct source-package versions.
+  All297 package copyright notices were present, with23 common-license files;
+  no `.dsc` source packages were present in the runtime tar.
+- The pinned management manifest's29 files verified, including notices for
+  its10 package records. Its BusyBox binary matches the initramfs input.
+- Including management, `Built-Using` and `Static-Built-Using` requirements
+  yields262 distinct source-package/version pairs. A real isolated APT
+  acquisition against snapshot `20261029T000000Z` resolved262/262, with no
+  missing versions. Decoded Sources SHA-256 values matched signed InRelease
+  metadata using the pinned Debian archive keyring. Historical expiry checking
+  was disabled; archive authentication is not independent signer authentication.
+- `source-resolution.json` retains exact source records, paths and checksums:
+  838 unique source files, totaling1,872,141,036 download bytes.
+  This is metadata resolution, not downloaded source, successful rebuilding,
+  complete corresponding-source fulfillment or redistribution clearance.
+- Kernel bundle, BusyBox and captured firmware-prefix input hashes verified.
+  The decompressed kernel matched the accepted Image hash; the bundle contains
+  1575 module files. Recorded attribution names Hardkernel72b282f, the retained
+  source compatibility patch, GCC15.3 and trim1/2/3 configuration fragments.
+  That attribution is not a fresh reproducibility result.
+- The copied firmware region's hash verified at offset32768, length3112960.
+  Firmware remains captured vendor input, not source-reproduced or
+  redistribution-qualified. Captured DTB attribution and complete
+  kernel/firmware source and license closure remain separate release gates.
+
+Storage blocked durable full-index retention: the host filesystem reported
+9,539,584 available bytes before publishing the source-resolution report.
+Compressed authenticated indexes and their InRelease files are RAM-only at
+`/dev/shm/rockos-source-indexes-20261110`; the audit JSON records that boundary.
+The host-side `authenticated-source-indexes/` directory contains only a
+keyring from the interrupted retention attempt, not the complete indexes.
+No accepted or rollback archive was deleted to make room.
+
+Next prerequisite: additional durable artifact capacity, sufficient for the
+1.87GB source download plus indexes, extraction and build headroom. Then
+preserve authenticated indexes, retrieve and verify the exact source files,
+and complete component-specific corresponding-source/license review,
+including kernel, captured firmware/DTB and the separately pinned application.
+Notices alone do not close the release gate. No new hardware cycle is required
+for this host-side work.
