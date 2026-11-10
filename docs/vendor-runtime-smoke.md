@@ -1833,3 +1833,49 @@ Do not silently weaken the four-signer contract or treat stale keys/digest-only
 checks as a workaround. Independent acceptable-key authentication and an
 explicit revocation-aware trust-policy decision precede production acceptance.
 The development appliance remains public-test-only.
+
+#### Cryptographic application attestation verification — 2026-11-10
+
+The installed GitHub CLI2.45.0 lacks attestation support. Staged official
+CLI2.103.3 only under the ignored audit directory; no host installation changed.
+The Linux AMD64 archive matched its published checksum and release API digest:
+`4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d`.
+This verifier acquisition relies on official GitHub HTTPS metadata, not
+independent signer authentication or a reproduced verifier binary.
+
+Executed `gh attestation verify` against the retained unchanged HTML and each
+retained bundle, with isolated HOME/config/cache and no account token supplied.
+The pinned-source run enforced:
+
+- Repository `OogaBoogaX/entropylab`;
+- Exact certificate identity
+  `https://github.com/OogaBoogaX/entropylab/.github/workflows/ci-cd.yml@refs/heads/rock`;
+- OIDC issuer `https://token.actions.githubusercontent.com`;
+- Source digest `c1037ba3a20d0c6db1b3265a7385b2944ce827e6` and ref `refs/heads/rock`;
+- SLSA provenance/v1 predicate and rejection of self-hosted runners.
+
+Bundle2 passed cryptographic verification for the pinned HTML digest.
+Verified certificate fields also match source/signer commit and numeric
+repository/owner identities1346225302/321613496 from retained upstream
+metadata. The output reports a verified Rekor transparency-log timestamp
+2026-10-10T15:49:15Z and CI invocation38064442511/attempts/1.
+CLI default GitHub/Sigstore trust roots were used;12 cached TUF/trusted-root
+files are retained with hashes.
+
+Four negative runs rejected: altered HTML bytes, wrong certificate identity,
+wrong source digest and wrong OIDC issuer. Temporary altered HTML was removed;
+the original application was never modified or executed.
+Bundles0/1 also cryptographically verify under their own source digests,
+`289975672a7355a9376313a1a593252e67e1dcef` and
+`f6ead89f28630cd4c82bc10505b4e1e9237a6881`; they are not admitted as evidence
+for the separately pinned source commit despite sharing the artifact digest.
+
+Evidence: `artifacts/provenance-audit-20261110/attestation-verification/`,
+including exact command/policy, verifier release metadata, bundles, full
+verification results, negative-run outputs and `trust-root-files.json`.
+This supersedes the decoded-only attestation limitation above. It verifies
+the signed workflow provenance claim, not an independent application rebuild,
+trustworthiness of workflow-controlled predicate claims, present ownership of
+repository names, code safety or release-signing-key identity. PGP revocation,
+independent acceptable-key authentication and explicit release trust policy
+remain separate blockers. No board or production-policy changes.
