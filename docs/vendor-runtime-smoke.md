@@ -1777,3 +1777,59 @@ independent DSC signer authentication or redistribution clearance.
 Component-specific review remains for kernel source/build inputs, captured
 firmware/DTB and the separately pinned application. No production approval,
 board changes, extraction/build run or new physical test is implied.
+
+#### Non-Debian component attribution and signer revocation — 2026-11-10
+
+Host-only component audit retained `kernel-source-audit.json`,
+`firmware-source-audit.json` and `application-source-audit.json` under
+`artifacts/provenance-audit-20261110/`. No image, board, application or
+trust-policy changes.
+
+Kernel: the Hardkernel source archive matches recorded
+`0527757f831e1c8b25946b5e1385f08d89166ba609572fafda83e7765704dc1d`.
+Archive/tree license texts match. All24 recursively resolved board-DTS
+dependencies match the archive; the board file is GPL-2.0+ OR MIT, but included
+headers have mixed licenses, so the complete source is not labelled blanket
+MIT. Captured, historically rebuilt and trim3-bundled DTBs all match
+`869094bdb00ffb13278d2788a9c0e4c2d8493be575eaf10c9c48e393a64451e4`.
+Compatibility-patch application in memory reproduces retained `capture.c`;
+all50 effective trim-fragment requests are consistent with resolved config.
+Bundle/Image/config identities and1575 modules match recorded build evidence.
+No clean kernel/module rebuild was performed; full toolchain closure and
+independent reproducibility remain open. Original vendor Image attribution is
+distinct from the retained trim3 source/build chain.
+
+Firmware: fresh prefix/region hashes and embedded banners match prior evidence.
+The banner revision resolves to [Hardkernel U-Boot
+`1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b`](https://github.com/hardkernel/u-boot/commit/1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b),
+whose GitHub metadata reports an unsigned commit. Its pinned rkbin submodule is
+`edbc96a14ce239144af4cff2d8f483e1a12c3f8d`.
+[U-Boot license policy](https://github.com/hardkernel/u-boot/blob/1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b/Licenses/README)
+specifies GPLv2 with per-file exceptions;
+[that rkbin revision's license](https://github.com/hardkernel/rk3568_rkbin/blob/edbc96a14ce239144af4cff2d8f483e1a12c3f8d/LICENSE)
+explicitly grants use/copy/distribution subject to its terms. License text is
+now retained, but exact captured DDR/ATF/OP-TEE-to-input mapping and applicable
+component-specific source/notice obligations remain unverified. A banner and
+repository grant do not clear the entire captured firmware image.
+
+Application: retained HTML still matches its pin, retained manifest and current
+upstream asset digest. Tag metadata targets the pinned source commit.
+Three retained Sigstore bundles contain matching artifact/commit/CI-run fields;
+payload decoding is not cryptographic attestation verification. Pinned custom
+source license and observed embedded MIT/BSD component notices are retained;
+complete transitive JavaScript/WASM license accounting remains open.
+
+**New release trust blocker:** [upstream's signing-key advisory](https://github.com/OogaBoogaX/entropylab/blob/rock/SECURITY.md#release-signing-keys)
+announces MrHodlX primary key
+`64434EE48A96C38E78B7875F4E7E416EE17D237C` revoked2026-10-30 after signer-computer
+compromise, explicitly distrusting its v1.0.0 signature. Exact compromise time
+is unstated; the certificate date2026-09-29 reflects generation with the key,
+not demonstrated compromise timing. This is not evidence of HTML tampering.
+Fresh isolated verification with public revocation yields three good signatures
+plus `REVKEYSIG`/`KEYREVOKED`, even though GnuPG exits0. A separate smoke of the
+actual fetcher's `verify_signatures` function correctly rejected that set.
+Evidence: `application-verifier-revocation-smoke.json` and retained GPG outputs.
+Do not silently weaken the four-signer contract or treat stale keys/digest-only
+checks as a workaround. Independent acceptable-key authentication and an
+explicit revocation-aware trust-policy decision precede production acceptance.
+The development appliance remains public-test-only.

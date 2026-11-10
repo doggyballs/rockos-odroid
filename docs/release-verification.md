@@ -5,6 +5,28 @@ standard library; signature verification additionally requires `gpg` on `PATH`.
 The script downloads files but never runs the HTML, JavaScript, or WASM, launches
 a browser, installs anything, or writes to the board.
 
+## Current release trust blocker — 2026-11-10
+
+[Upstream revoked MrHodlX's key](https://github.com/OogaBoogaX/entropylab/blob/rock/SECURITY.md#release-signing-keys)
+`64434EE48A96C38E78B7875F4E7E416EE17D237C`, announced2026-10-30 after
+signer-computer compromise, and explicitly says its v1.0.0 signature is
+untrusted. Retained historical KEYS predates the revocation update: four
+historical good signatures do not establish current acceptance.
+The HTML still matches its pinned digest; this audit found no evidence of
+artifact tampering. The other three signatures remain cryptographically
+verifiable, but independent acceptable-key authentication is still open.
+
+A host-only smoke invoking the actual `verify_signatures` function with
+the retained manifest/signatures and public revocation confirmed rejection.
+GnuPG's exit status alone is insufficient: it can return0 alongside
+`REVKEYSIG`/`KEYREVOKED`; this verifier rejects the invalid status.
+Keep that fail-closed behavior. The commands below document the existing
+four-signer contract, not a presently accepted revocation-aware policy.
+Do not use `--gpg skip` or an old local key fixture to bypass this blocker.
+Changing the signer/trust policy requires an explicit decision supported by
+independent authentication; application bytes and pins remain unchanged.
+
+
 ```sh
 python3 scripts/fetch_entropylab.py --gpg required
 ```
