@@ -1722,3 +1722,29 @@ and complete component-specific corresponding-source/license review,
 including kernel, captured firmware/DTB and the separately pinned application.
 Notices alone do not close the release gate. No new hardware cycle is required
 for this host-side work.
+
+#### Verified redundant-image cleanup — 2026-11-10
+
+Operator requested cleanup before expanding the VM. Removed only two redundant
+raw images after successful complete comparisons:
+
+- `/home/agent/ubuntu-22.04-gnome-desktop-odroidm1s-20260417-bsp.img`:
+  `xz -dc` of its retained `.img.xz` archive matched the full raw file using
+  `cmp`, with pipeline failure propagation enabled.
+- `/home/agent/Armbian_community_26.11.0-trunk.108_Odroidm1s_trixie_current_6.18.57_minimal.img`:
+  `cmp` verified equality with the retained same-named file under
+  `/home/agent/odroid-m1s-armbian.svkDmaGd/`.
+
+No accessible open handles were reported by `fuser` for either removed path.
+The PHY-modified Armbian image, accepted RockOS image, rollback archives,
+eMMC backup, pinned inputs and board were untouched.
+Filesystem free space rose from6.4MiB to approximately6.2GiB.
+After source-index preservation, available space measured6,574,559,232 bytes.
+
+Both authenticated Sources indexes and InRelease files were copied from RAM
+to `artifacts/provenance-audit-20261110/authenticated-source-indexes/`,
+synced and byte-compared. Decoded Sources, InRelease and retained keyring
+hashes matched the audit report. `source-resolution.json` now records durable
+host retention, superseding the RAM-only status above. The immediate
+source-download storage blocker is cleared without resizing the VM.
+Source extraction and rebuild capacity are not yet established.
