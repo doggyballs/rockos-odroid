@@ -1748,3 +1748,32 @@ hashes matched the audit report. `source-resolution.json` now records durable
 host retention, superseding the RAM-only status above. The immediate
 source-download storage blocker is cleared without resizing the VM.
 Source extraction and rebuild capacity are not yet established.
+
+#### Exact Debian source retention — 2026-11-10
+
+Executed `artifacts/provenance-audit-20261110/acquire-sources.py` against
+the retained authenticated Sources indexes. The acquisition checks index,
+InRelease and keyring hashes, matches each requested file's path/size/SHA-256
+to its source record, and downloads only pinned snapshot URLs. Four bounded
+workers stream files, reject excess size or digest mismatch, sync verified
+files and publish them under content-hash directories. Existing retained
+files are verified before reuse; no source extraction or code execution.
+
+Result: all838 unique files for262 exact source-package versions retained,
+totaling1,872,141,036 bytes. Every file passed expected size and SHA-256.
+`source-acquisition.json` records per-file identities, paths and outcomes;
+source archives reside under the audit directory's `sources/`.
+
+A separate source-descriptor coverage check passed for all262 versions:
+the `.dsc` hash, Source and Version match the authenticated record, and every
+Checksums-Sha256 reference maps to a verified retained file of the expected
+size. Evidence: `source-coverage.json`. Available filesystem space then
+measured4,696,133,632 bytes.
+
+This supersedes the source-not-downloaded limitation above. It closes exact
+Debian source acquisition, including recorded static dependencies, not
+source-to-binary reproduction, complete corresponding-source compliance,
+independent DSC signer authentication or redistribution clearance.
+Component-specific review remains for kernel source/build inputs, captured
+firmware/DTB and the separately pinned application. No production approval,
+board changes, extraction/build run or new physical test is implied.
