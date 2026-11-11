@@ -36,6 +36,38 @@ External notice evidence now accounts for the six shipped npm packages, four add
 
 Component and PGP evidence: `artifacts/provenance-audit-20261110/application-source-audit.json` and `application-verifier-revocation-smoke.json`.
 
+### External notice package follow-through — 2026-11-11
+
+The offline generator produced two byte-identical archives, independently
+verified against an exact input lock: 928 input files, 930 archive members,
+SHA-256 `7200b559eb4de535428353905445f38f437f0b825fb207c3e132a35a5d7cf931`.
+Evidence and deliverable:
+`artifacts/provenance-followthrough-20261111/notices/entropylab-notices-a.tar`,
+its checksum sidecar, `input-lock.json`, generator/verifier and
+`verification.json`. Changing a notice byte and recomputing the outer checksum
+still failed the independent member-hash verification. No HTML bytes changed;
+this external audit/release-preparation archive is not installed in an image.
+
+Pinned history supplies two earlier root MIT notices, retained conservatively:
+initial commit `e5db27080c9e9ed829333a641b05b84eacdae2ab` credits Wicked;
+`e0fd7ed1d4933e2e226ce4e68814388960bc8769` credits Mr. Hodl and Wicked.
+`f2ef64e1f7b9bbbdd409862b98233c6482931a9f` introduces the custom license.
+Those earlier grants do not establish permissions for all later contributions.
+The historical `hex_lit` fork and exact crate still supply no author-specific
+full MITNFA notice. LifeHash introduction/attribution commits identify the
+adaptation and MIT/BSD-2-Clause-Patent attribution, but not its initial base
+revision; the later fuzz-reference pin does not close that gap.
+
+`UNRESOLVED-OBLIGATIONS.json` records these limits. The maintainer request draft
+is **unsent**. Exact missing notices, contributor/relicensing scope and the
+LifeHash base still require upstream clarification; legal clearance and
+production approval remain false. Future application packaging should install
+the separate notices under `/usr/share/doc/rockos-entropylab/<full-commit>/`
+and bind their digest in the runtime manifest, without modifying EntropyLab.
+The management payload does not carry the application and is not a substitute
+installation location. D14's signer-policy hold remains unchanged.
+
+
 ## Edge candidate workflow
 
 Edge is opt-in and visibly experimental, not equivalent to a release. "Most recent commit" means resolving the selected upstream branch at acquisition time, recording its full commit ID, then producing a fixed candidate with an exact artifact hash. Installed versions must not track a moving branch or auto-update during a wallet session.

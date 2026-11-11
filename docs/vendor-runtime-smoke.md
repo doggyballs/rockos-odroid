@@ -2003,8 +2003,8 @@ The actual compiler command and all24 source dependencies/hashes are retained
 in `kernel-dtb-compiler-command.txt` and `kernel-dtb-source-inputs.json`;
 result/log: `kernel-dtb-rebuild.json`, `kernel-dtb-build.log`.
 This closes captured **kernel** DTB source correspondence. The separate
-14,500-byte U-Boot FIT DTB remains unattributed to a reproduced source build.
-Source license declarations are recorded, not blanket redistribution approval.
+14,500-byte U-Boot FIT DTB was still open at this stage; its subsequent
+reproduction is recorded below. No blanket redistribution approval is implied.
 
 Created an independent clean checkout at
 `46f46c43ed5f6b7ef1ed899d4708bbe053b7d444`, with a fresh output directory.
@@ -2042,3 +2042,203 @@ pinned inputs, not a fresh Debian bootstrap or rebuilding distro binaries
 from source. It does not resolve revoked-signing-key trust, firmware
 source/licensing gaps, production policy or untested hardware scenarios.
 No board access, reflash, application change or new native acceptance claim.
+
+#### Historical bootloader FIT DTB reproduction — 2026-11-11
+
+Pinned Hardkernel U-Boot `1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b`
+was acquired as an official source archive; all 13,784 Git blobs, including
+symlink target bytes, matched the retained complete Git tree.
+The archive SHA-256 is
+`d296d6b9efa542ff58a5c8c94cb0ef5327e8763dc30136bbb40dbe598d675faf`.
+The original `odroid_rk3566_defconfig`, vendor DTC and `fdtgrep` rules produced
+the captured **bootloader** FIT DTB exactly: 14,500 bytes, SHA-256
+`11938f6df3597f928f4aeb9fd0e78590bb20068732d3d4162ef93bab2e330e15`.
+The result was compared byte-for-byte, not merely by decompiled text.
+
+The top-level `dtbs` target also builds U-Boot and failed on old `cmd/bcb.c`
+with GCC15. No source patch or warning suppression was used. Invoking the
+original device-tree and filtering rules directly, including the top-level
+Makefile's source `VPATH`, succeeded. This uses the retained Buildroot compiler
+for preprocessing and native tools built from the pinned vendor source;
+it does not reproduce SPL/U-Boot executable code with a substitute compiler.
+
+Captured SPL/U-Boot identify GCC11.3.1 20220604, revision
+`591c0f4b92548e3ae2e8173f4f93984b1c7f62bb`, and
+`GNU ld (Linaro_Binutils-2022.06) 2.37.20220122`.
+The checked vendor/wiki routes returned403, Linaro archive URLs redirected
+to HTML, a checked mirror returned404, and an archive-index request timed out.
+These checks do not establish universal unavailability. Exact compiler inputs,
+authenticated checksums and historical build/configuration metadata remain
+missing; SPL/U-Boot reproduction is **not** claimed. The vendor request also
+asks for corresponding-source/licensing terms for the pinned DDR/ATF/OP-TEE
+binaries. It is retained **unsent**, not represented as vendor engagement.
+
+Evidence: `artifacts/provenance-followthrough-20261111/bootloader/`,
+including `source-tree-integrity.json`, build/input logs,
+`dtb-comparison.json`, `summary.json`, retrieval probes and
+`VENDOR-REQUEST-DRAFT.txt`. No firmware execution, board contact, flash,
+eMMC change or accepted-image modification.
+
+#### Live-canary power-loss preparation — 2026-11-11
+
+P45-POWER-02 is **preparation, not physical acceptance**. P45-POWER-01's
+accepted single interruption/recovery cycle remains unchanged and is not
+being repeated as if it observed live canaries. On that older image, canary
+CHECK lines appear after cleanup; BEGIN and the HTML hash are not live-canary
+proof. Its serialized API cannot supply the required positive handshake.
+
+A distinct development candidate adds fixed `qualify-power` and public boot/
+residue status, without changing the application, rootfs, kernel, DTB or
+firmware. Candidate SHA-256:
+`6484640d58e64d52e5774ab8da35afb963739fa5294f52e97176d8a0f8daba4d`,
+2,298,478,592 bytes. Payload manifest:
+`bfe4914036fd6c2e438431a5947914688bb02615c09b782b6ca4f90721d091e5`.
+Builder immutable-region and filesystem checks passed. Evidence lives in
+`artifacts/provenance-followthrough-20261111/power/`.
+
+The initial candidate failed the real VM's first `status` action: the
+controller's bounded reader returns bytes, while its UUID regex requires
+text. Explicit ASCII decoding fixes the contract; the failed manifest and
+`vm-final/verdict.json` are retained, not presented as acceptance.
+An additional closed-output fault injection reproduced revocation output
+bypassing cleanup. Output loss now latches failure/interruption without
+bypassing cleanup, and SIGHUP uses the bounded interruption path.
+The host parser/control-flow smoke passed12 checks, including wrong boot,
+out-of-order/nondecreasing deadline, malformed/truncated protocol,
+LIVE-after-revocation, fabricated PASS and stale-gate rejection. This
+throwaway fake-SSH exercise is not real transport or physical evidence.
+Final-image VM and durable-archive outcomes are recorded separately below.
+
+**Protocol and limits.** The observer uses only the fixed public bytes
+`RockOS qualification PUBLIC CANARY v1\n` at
+`rockos-qualification-public-canary-v1` in `/run`, `/tmp`, `/var/tmp`, `/home`,
+`/dev/shm`, `/run/rockos-chromium` and `/run/rockos-chromium-payload`.
+Each LIVE record follows passing accumulated policy checks, a live tracked
+Chromium process, active/running session, observed confinement report and
+fresh reads of all seven canaries. Fields are boot UUID, consecutive sequence
+and remaining milliseconds. The fixed300-second hold cannot renew itself;
+REVOKED precedes normal cleanup, and completion always fails the
+`power_cut_not_observed` check. No power switch or arbitrary command was added.
+
+The host recorder pins SSH, fsyncs bounded public JSONL before presenting its
+gate, and requires three ordered frames for the expected boot, at most
+three seconds of conservative sample age and at least120 seconds remaining.
+The age bound uses invocation time and remote remaining time, not receipt
+time alone; slow startup may conservatively prevent the gate. Do not loosen
+it during a trial. SSH loss, a recorder exit or a new host key is never proof
+of physical power interruption. There is no electrical-edge recorder:
+even a successful trial establishes fresh observation immediately before an
+operator-attested cut, not byte-level simultaneity at the electrical edge.
+
+**Coordinated native procedure — not authorization to execute now:**
+
+1. Agree one new-candidate deployment/interruption/reader/recovery session,
+   an immediate STOP cue and a communication path independent of board SSH.
+   Preserve the accepted archive/recovery media and Ubuntu eMMC. Public data
+   only; no transfer medium, wallet secrets, private-key contents, journals
+   or browser-profile dumps in evidence. Identify the actual power supply
+   and exclude USB/data/display/peripheral back-power paths before arming.
+2. Identify the currently authorized spare whole SD and reader afresh. Use
+   the established guarded flash/readback workflow for this exact candidate.
+   Do not infer a target from an old `/dev/sdX` name. Authenticate the boot's
+   entire RAM-host-key fingerprint through trusted local HDMI/serial, then
+   independently match a scan before creating a dedicated known-hosts file.
+   If HDMI End Session is needed, do it **before** arming; preserve recovery
+   fingerprints separately. Never disable strict host-key checking.
+3. Through strict SSH, record `status`, explicitly `restart`, then record
+   `status` again. Require native environment, isolated management, root
+   links down, all three kiosk services active, valid `boot_id` and all seven
+   `public_canary_present` values false. Record candidate identity separately:
+   status does not attest the full image hash. Obtain visible public-data
+   application/ready confirmation. Preexisting canaries mean STOP, not cleanup.
+4. On the powered host, use the actual local key path, verified known-hosts
+   file, expected boot UUID and a new ignored output path:
+
+   ```sh
+   scripts/capture-power --host "$HOST" --identity "$KEY" \
+     --known-hosts "$KNOWN" --boot-id "$BOOT_ID" \
+     --output "$EVIDENCE/precut-power.jsonl"
+   ```
+
+   Wait for the fsynced LIVE coordination gate, never an estimated sleep,
+   BEGIN, HTML hash or final PASS. Only under the separately agreed physical
+   authorization, give an immediate cue while the gate is fresh. Operator
+   removes actual board power without End Session, reset, stop or SD removal,
+   and attests action/time and complete loss of power. Cancel on stale/
+   unavailable gate, FAIL/REVOKED, wrong identity or insufficient readiness.
+   Never use a delayed chat message as the immediate cue.
+5. Optional terminal input `CUT` records an already-performed human
+   attestation, not permission or independent proof. If EOF arrives first,
+   retain a separate contemporaneous event record. The last positive frame
+   and action must establish the at-most-three-second bound; otherwise the
+   live-at-cut result is inconclusive. Preserve transport failures/partial
+   evidence; no automatic retry. Normal expiry cleans up and is not a cut.
+6. With the board completely OFF, move only the system SD into the host
+   reader; prevent automount. No mount/fsck/repair/reflash/trim. Re-identify
+   the reader, whole-device capacity and authorization. With `IMAGE` naming
+   the verified **raw new candidate**, use the established read-only checks:
+
+   ```sh
+   scripts/flash-sd --check --image "$IMAGE" --sha256 "$SHA256" \
+     --device "$TARGET" --expected-size "$TARGET_BYTES" \
+     --expected-serial "$READER_SERIAL"
+   sudo /usr/bin/cmp --bytes "$IMAGE_BYTES" -- "$IMAGE" "$TARGET"
+   ```
+
+   `cmp` exit0 proves equality of the image extent; exit1 is mismatch and
+   other nonzero exits are errors/inconclusive. Record identities and whether
+   observed directly or operator-reported. Never enter a sudo password into
+   chat/logs. Preserve mismatches untouched; do not reflash over evidence.
+   Only after PASS, return SD to the powered-off board and restore power.
+7. Authenticate the recovered RAM host key again through trusted local
+   HDMI/serial; address continuity is not identity. FIRST authenticated action
+   is `status`, before any qualification/restart/stop. Require a different
+   boot UUID, native/isolation policy and all seven fixed paths absent.
+   If HDMI End Session was necessary for authentication, explicitly record
+   that the two session/payload paths were already cleaned: their absence
+   is post-cleanup evidence only. The five host tmpfs paths retain their
+   narrower prequalification residue scope. Do not invent serial access.
+8. Preserve that residue evidence, then explicitly `restart`, run one normal
+   `qualify`, and `restart`/`status` again. Obtain visible EntropyLab return.
+   Do not rerun historical crash43/43 solely to reconfirm it. Link the new
+   image, pre-cut UUID/frames/action timing, physical attestation, read-only
+   comparison, authenticated recovery UUID, residue scope and normal result
+   in one outcome record. Report failed/inconclusive components separately.
+
+Excluded: secure RAM erasure/remanence, browser-internal wallet copies,
+DRAM/register forensics, hidden flash/FTL state, unused SD tail, eMMC, transfer
+media, electrical voltage tracing, repeated-cycle reliability, complete
+application workflows, verified boot/anti-rollback and production/offline
+approval. D14 remains enforced. No board access or physical action occurred
+during this host preparation.
+
+Durable candidate retention passed complete decompression, size/SHA-256 and
+byte-for-byte comparison against the raw candidate; archive and manifest
+were fsynced. Archive:
+`artifacts/rockos-m1s-management-power-20261111.img.xz`,
+285,758,132 bytes, SHA-256
+`294102f285548e2b265675db02d3a09dbdd166b2dc6b5abc365b4b6aeba64bd5`.
+The adjacent raw-image manifest and archive checksum are retained;
+`candidate-preservation.json` records the observed result and5,102,252,032
+free host bytes afterward. The accepted crash/recovery archive was not changed.
+
+Final candidate VM (`vm-final-v2/verdict.json`) passed **117 management/
+display/protocol checks**, with normal observer38/38 and forced-crash43/43
+PASS. The real strict-SSH path rejected action arguments, wrong known-host
+key and wrong boot identity; both a disconnected stream and locally
+interrupted recorder still reached cleanup. Paused SSH was not fresh.
+The full300-second hold preserved99 LIVE frames, then REVOKED, FAIL and
+remote exit1, with all seven fixed paths absent afterward and the same boot
+UUID. No cut attestation was fabricated; source-image nonmutation passed.
+The complete run took1,819.09 seconds. Host parser/control-flow evidence
+separately passed12 checks; it is not counted as real SSH or native evidence.
+
+**Native freshness is still unverified.** The VM's conservative age bound
+was at least13.0556 seconds, so the three-second coordination gate correctly
+never opened. The host parser's fast synthetic stream exercised opening and
+stale revocation, but cannot establish native timing. Do not relax the gate
+to manufacture a usable VM/native cue. The next physical session must first
+deploy/authenticate this candidate and establish an actual fresh native gate;
+if it cannot, stop without a cut. `integration-verification.json` links the
+bounded results and explicitly records no board access, physical interruption,
+accepted-image change or production approval.

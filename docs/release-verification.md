@@ -32,6 +32,12 @@ rejected for production; public-data development may continue. No required
 signer is removed, and the independently reproduced application or verified
 CI attestation is not substituted for acceptable signer authentication.
 
+The 2026-11-11 external notice package is independently verified and
+reproducible, but still carries unresolved upstream attribution/license
+obligations. See [application provenance](application-provenance.md).
+Notice packaging does not resolve the revoked-key blocker or authorize
+production distribution; maintainer/vendor request drafts remain unsent.
+
 
 ```sh
 python3 scripts/fetch_entropylab.py --gpg required

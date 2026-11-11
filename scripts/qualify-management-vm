@@ -612,6 +612,156 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
     serial.wait(lambda: serial.heartbeat > previous, process, timeout=15)
     check('retained-cleanup-root-monitor-survived', not serial.failed and serial.heartbeat > previous)
     negative['rejection_confirmed'] = True
+    exercise_power(process, serial, work, port, client, wrong_client, report, output)
+
+
+def exercise_power(process, serial, work, port, client, wrong_client, report, output):
+    """Exercise the real bounded API and fail-closed host capture; never cut power."""
+    known = work / 'known_hosts'
+    paths = {'/run', '/tmp', '/var/tmp', '/home', '/dev/shm',
+             '/run/rockos-chromium', '/run/rockos-chromium-payload'}
+    live_pattern = re.compile(
+        r'QUALIFICATION POWER LIVE boot_id=([0-9a-f-]{36}) sequence=([0-9]+) remaining_milliseconds=([0-9]+) canaries=7')
+
+    def check(name, ok):
+        report['stage'] = name
+        report['checks'][name] = bool(ok)
+        require(ok and not serial.failed, 'Power-hold consumer VM check failed')
+
+    def command(name):
+        result = ssh_command(port, client, known, name)
+        check('power-command-' + name, result.returncode == 0)
+        return json.loads(result.stdout)
+
+    def records(path):
+        if not path.exists():
+            return []
+        # A concurrently appended final record may not yet be complete.
+        return [json.loads(line) for line in path.read_bytes().split(b'\n')[:-1]]
+
+    def capture(path, boot_id, hosts=known):
+        return [sys.executable, str(BASE / 'scripts/capture-power'),
+                '--host', '127.0.0.1', '--port', str(port),
+                '--identity', str(client), '--known-hosts', str(hosts),
+                '--boot-id', boot_id, '--output', str(path), '--no-operator']
+
+    def cleaned(name):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            result = ssh_command(port, client, known, 'status')
+            if result.returncode == 0:
+                state = json.loads(result.stdout)
+                if (all(value in ('inactive', 'failed') for value in state['kiosk'].values()) and
+                        all(value is False for value in state['public_canary_present'].values())):
+                    check(name, state['boot_id'] == before['boot_id'])
+                    return
+            time.sleep(0.5)
+        check(name, False)
+
+    for index, text in enumerate(('qualify-power --duration 30', 'qualify-power; id',
+                                 'qualify-power --environment native', 'qualify-power --termination crash')):
+        result = ssh_command(port, client, known, text)
+        check('power-arguments-refused-' + str(index), result.returncode not in (0, 255))
+    before = command('status')
+    check('power-status-fixed-residue-scope', set(before['public_canary_present']) == paths and
+          all(value is False for value in before['public_canary_present'].values()))
+    check('power-status-boot-identity',
+          re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', before['boot_id']))
+    bad_hosts = work / 'wrong-host-key'
+    bad_hosts.write_text(known.read_text().split()[0] + ' ' +
+                         ' '.join(Path(str(wrong_client) + '.pub').read_text().split()[:2]) + '\n')
+    path = output / 'power-wrong-host.jsonl'
+    result = subprocess.run(capture(path, before['boot_id'], bad_hosts), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    events = records(path)
+    check('power-wrong-host-rejected', result.returncode == 2 and
+          events[-1].get('ssh_returncode') == 255 and
+          not any(event['kind'] == 'gate' and event['fresh'] for event in events))
+
+    command('restart')
+    path = output / 'power-wrong-boot.jsonl'
+    result = subprocess.run(capture(path, '00000000-0000-0000-0000-000000000000'),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=60)
+    events = records(path)
+    check('power-wrong-boot-aborted', result.returncode == 1 and events[-1]['kind'] == 'aborted' and
+          not any(event['kind'] == 'gate' and event['fresh'] for event in events))
+    cleaned('power-disconnected-stream-cleanup')
+
+    command('restart')
+    path = output / 'power-local-interrupt.jsonl'
+    child = subprocess.Popen(capture(path, before['boot_id']), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and child.poll() is None:
+            if any(event['kind'] == 'remote_line' and live_pattern.fullmatch(event['line'])
+                   for event in records(path)):
+                break
+            time.sleep(0.2)
+        else:
+            check('power-interrupt-live-prerequisite', False)
+        child.send_signal(signal.SIGINT)
+        child.communicate(timeout=15)
+        events = records(path)
+        check('power-local-interrupt-inconclusive', child.returncode == 1 and
+              events[-1]['kind'] == 'aborted' and
+              not any(event['kind'] == 'operator_cut_attestation' for event in events))
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    cleaned('power-local-interrupt-cleanup')
+
+    command('restart')
+    path = output / 'power-hold-host.jsonl'
+    child = subprocess.Popen(capture(path, before['boot_id']), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ssh_pid = None
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and child.poll() is None:
+            events = records(path)
+            if sum(event['kind'] == 'remote_line' and bool(live_pattern.fullmatch(event['line']))
+                   for event in events) >= 3:
+                break
+            time.sleep(0.2)
+        else:
+            check('power-pause-live-prerequisite', False)
+        children = Path('/proc/' + str(child.pid) + '/task/' + str(child.pid) + '/children').read_text().split()
+        check('power-capture-single-ssh-child', len(children) == 1)
+        ssh_pid = int(children[0])
+        check('power-capture-ssh-child-identity', Path(os.readlink('/proc/' + str(ssh_pid) + '/exe')).name == 'ssh')
+        os.kill(ssh_pid, signal.SIGSTOP)
+        time.sleep(4)
+        gates = [event['fresh'] for event in records(path) if event['kind'] == 'gate']
+        check('power-paused-stream-not-fresh', not gates or gates[-1] is False)
+        os.kill(ssh_pid, signal.SIGCONT)
+        ssh_pid = None
+        child.communicate(timeout=410)
+        check('power-capture-inconclusive-exit', child.returncode == 2)
+    finally:
+        if ssh_pid is not None:
+            os.kill(ssh_pid, signal.SIGCONT)
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    events = records(path)
+    lines = [event['line'] for event in events if event['kind'] == 'remote_line']
+    live = [live_pattern.fullmatch(line) for line in lines if line.startswith('QUALIFICATION POWER LIVE ')]
+    check('power-positive-live-stream', len(live) >= 3 and all(live) and
+          all(match[1] == before['boot_id'] for match in live))
+    check('power-no-synthetic-success', 'QUALIFICATION POWER REVOKED' in lines and
+          'QUALIFICATION FAIL' in lines and 'QUALIFICATION PASS' not in lines and
+          lines.index('QUALIFICATION POWER REVOKED') > max(index for index, line in enumerate(lines)
+                                                        if line.startswith('QUALIFICATION POWER LIVE ')))
+    check('power-capture-no-cut-attestation',
+          not any(event['kind'] == 'operator_cut_attestation' for event in events))
+    check('power-timeout-is-nonzero', events[-1]['kind'] == 'end' and events[-1]['ssh_returncode'] != 0)
+    cleaned('power-timeout-cleanup-without-reboot')
+    report['power_scope'] = 'Real VM SSH, fsynced host capture, transport faults and bounded cleanup; no physical cut or recovery acceptance'
+    report['power_fresh_gate_observed'] = any(event['kind'] == 'gate' and event['fresh'] for event in events)
+    command('restart')
 
 
 def main():
@@ -653,6 +803,7 @@ def main():
                       'Image management payload/unit reused; RAM-only test client public key and environment=vm replace native values',
                       'Independent trusted-serial watchdog continuously checks root network and /run noexec; Type=exec with 1800s runtime bound replaces the shared one-shot startup deadline',
                       'Remote qualify and qualify-crash invoke the shared observer in PID1 network namespace; crash sends fixed SIGKILL after public canary/process observations',
+                      'Fixed qualify-power streams seven public canaries; wrong host/boot, local interruption, paused SSH and 300-second expiry exercise fail-closed capture and cleanup without physical power loss',
                       'After positive lifecycle/display coverage only, trusted serial installs a RAM-only preparation ExecStopPost=/bin/true fault; real qualify-crash must reject retained public canary/paths, then packaged cleanup restores the fixture',
                       'Modern virtio-gpu with kernel dependency closure drives actual Linux tty1 framebuffer; QMP retains PPM scanout',
                       'Cage remains headless: VT page evidence is not EntropyLab GUI or native HDMI evidence'],

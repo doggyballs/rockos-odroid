@@ -187,6 +187,8 @@ class Observer:
             for _property, name in fields:
                 self.timing_unavailable[name] = 'services_not_observed'
         self.service_timing_read = False
+        self.power_sequence = 0
+        self.output_available = True
 
     def identify_guest(self):
         # Refuse accidental workstation invocation before any write probe.
@@ -210,7 +212,15 @@ class Observer:
         self.host_userns = os.readlink('/proc/1/ns/user')
 
     def emit(self, line):
-        print(line, flush=True)
+        if not self.output_available:
+            return
+        try:
+            print(line, flush=True)
+        except BrokenPipeError:
+            # Lost evidence is failure, but must not bypass bounded cleanup.
+            self.output_available = False
+            self.interrupted = True
+            self.check('observer_output_available', False)
 
     def check(self, name, passed):
         self.checks[name] = self.checks.get(name, True) and bool(passed)
@@ -463,6 +473,31 @@ class Observer:
             self.check('payload_canary_roundtrip', capped(self.payload_canary, 128).encode() == PUBLIC)
         return True
 
+    def power_sample(self):
+        # Fixed public paths only; never expose arbitrary file contents.
+        if not all(self.checks.values()):
+            raise RuntimeError('power observation policy failure')
+        if not self.browser_seen or not self.inner_seen:
+            return
+        state = properties(SESSION)
+        if (state['ActiveState'] != 'active' or state['SubState'] != 'running' or
+                not any(process_present(*browser) for browser in self.browser_tracked)):
+            raise RuntimeError('power observation session unavailable')
+        paths = [*self.canaries, self.runtime_canary, self.payload_canary]
+        if (len(paths) != 7 or any(path is None for path in paths) or
+                not all(capped(path, 128).encode() == PUBLIC for path in paths)):
+            raise RuntimeError('power observation canary unavailable')
+        boot_id = capped('/proc/sys/kernel/random/boot_id', 64).strip()
+        if not re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot_id):
+            raise RuntimeError('power observation boot identity unavailable')
+        remaining = int((self.started + self.args.duration - time.monotonic()) * 1000)
+        if remaining <= 0 or self.interrupted:
+            return
+        self.power_sequence += 1
+        self.emit('QUALIFICATION POWER LIVE boot_id=' + boot_id +
+                  ' sequence=' + str(self.power_sequence) +
+                  ' remaining_milliseconds=' + str(remaining) + ' canaries=7')
+
     def assess_cleanup(self, states):
         stopped = all(states.get(unit, {}).get('ActiveState') in ('inactive', 'failed')
                       for unit in (SESSION, SEAT, PREPARE))
@@ -602,11 +637,17 @@ class Observer:
                     running = False
                 if not running:
                     break
+                if self.args.power_hold:
+                    self.power_sample()
                 time.sleep(0.5)
             self.check('observer_not_interrupted', not self.interrupted)
         except Exception:
             self.check('observer_execution', False)
         finally:
+            if self.args.power_hold:
+                # Revoke before cleanup; expiry/abort cannot prove a physical cut.
+                self.emit('QUALIFICATION POWER REVOKED')
+                self.check('power_cut_not_observed', False)
             cleaned = False
             try:
                 cleaned = self.cleanup()
@@ -719,7 +760,10 @@ def main():
     parser.add_argument('--duration', type=int, default=120)
     parser.add_argument('--environment', choices=('native', 'vm'), default='native')
     parser.add_argument('--termination', choices=('stop', 'crash'), default='stop')
+    parser.add_argument('--power-hold', action='store_true')
     args = parser.parse_args()
+    if args.power_hold and (args.duration != 300 or args.termination != 'stop'):
+        parser.error('power hold requires duration 300 and termination stop')
     if not 30 <= args.duration <= 300:
         parser.error('duration must be 30..300 seconds')
     observer = Observer(args)
@@ -727,6 +771,7 @@ def main():
         observer.interrupted = True
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
     return observer.run()
 
 

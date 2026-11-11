@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Host-only evidence capture. Never authorizes or performs a hardware cut."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import subprocess
+import sys
+import time
+
+LIVE = re.compile(r'QUALIFICATION POWER LIVE boot_id=([0-9a-f-]{36}) sequence=([0-9]+) remaining_milliseconds=([0-9]+) canaries=7')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', required=True)
+    parser.add_argument('--port', type=int, default=22)
+    parser.add_argument('--identity', required=True, type=Path)
+    parser.add_argument('--known-hosts', required=True, type=Path)
+    parser.add_argument('--boot-id', required=True)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--no-operator', action='store_true', help='VM capture only; cannot record a cut')
+    args = parser.parse_args()
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]*', args.host) or
+            not 1 <= args.port <= 65535 or
+            not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', args.boot_id)):
+        parser.error('Invalid public endpoint or boot identity')
+    if not args.no_operator and not sys.stdin.isatty():
+        parser.error('Operator terminal required')
+    os.umask(0o077)
+    fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    started = time.monotonic()
+    def save(kind, **fields):
+        data = (json.dumps(dict(kind=kind, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                               host_monotonic_seconds=time.monotonic(), **fields), sort_keys=True) + '\n').encode()
+        offset = 0
+        while offset < len(data):
+            offset += os.write(fd, data[offset:])
+        os.fsync(fd)
+    process = None
+    try:
+        save('begin', boot_id=args.boot_id, scope='pre-cut public evidence only; no physical verdict')
+        command = ['ssh', '-F', '/dev/null', '-T', '-p', str(args.port), '-i', str(args.identity.resolve()),
+                   '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                   '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(args.known_hosts.resolve()),
+                   '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
+                   '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=3',
+                   'root@' + args.host, 'qualify-power']
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ, 'ssh')
+        if not args.no_operator:
+            selector.register(sys.stdin, selectors.EVENT_READ, 'operator')
+        pending = b''
+        total = 0
+        sequence = 0
+        remaining = 300001
+        last_live = None
+        revoked = False
+        marked = False
+        gate = False
+        print('WAIT. No cut authorization. CTRL-C aborts local capture; remote cleanup remains bounded.', flush=True)
+        def fresh_at(now):
+            # The remote observer cannot start before this local invocation.
+            # This conservative age bound also rejects delayed/buffered frames;
+            # receipt time alone is not proof that a sample is recent.
+            age_bound = now - started - (300000 - remaining) / 1000
+            return (last_live is not None and now - last_live <= 3 and
+                    age_bound <= 3 and sequence >= 3 and
+                    remaining - max(0, int(age_bound * 1000)) >= 120000 and not revoked)
+        while time.monotonic() - started < 410:
+            current = time.monotonic()
+            fresh = fresh_at(current)
+            if fresh != gate:
+                gate = fresh
+                save('gate', fresh=gate)
+                print('LIVE evidence fsynced; coordination gate valid (not permission to cut).' if gate else
+                      'STOP: live coordination gate unavailable. Do not cut.', flush=True)
+            events = selector.select(0.2)
+            ended = False
+            for key, _mask in events:
+                if key.data == 'operator':
+                    value = sys.stdin.readline()
+                    if not value:
+                        selector.unregister(sys.stdin)
+                        continue
+                    if value.strip() == 'CUT':
+                        fresh_now = fresh_at(time.monotonic())
+                        save('operator_cut_attestation', within_fresh_gate=fresh_now, sequence=sequence,
+                             note='Human says physical cut just occurred; not independently verified')
+                        marked = True
+                        print('Cut attestation saved; NOT physical acceptance.', flush=True)
+                    else:
+                        print('Only CUT records an already-performed, separately coordinated cut. No input text retained.', flush=True)
+                    continue
+                data = os.read(process.stdout.fileno(), 4096)
+                if not data:
+                    ended = True
+                    break
+                total += len(data)
+                if total > 512 * 1024:
+                    raise RuntimeError('bounded capture exceeded')
+                pending += data
+                if len(pending) > 8192:
+                    raise RuntimeError('bounded line buffer exceeded')
+                while b'\n' in pending:
+                    raw, pending = pending.split(b'\n', 1)
+                    if len(raw) > 1024:
+                        raise RuntimeError('bounded line exceeded')
+                    line = raw.decode('ascii', errors='strict').rstrip('\r')
+                    received = time.monotonic()
+                    save('remote_line', line=line)
+                    match = LIVE.fullmatch(line)
+                    if match:
+                        boot, next_sequence, next_remaining = match.groups()
+                        next_sequence, next_remaining = int(next_sequence), int(next_remaining)
+                        if (boot != args.boot_id or next_sequence != sequence + 1 or
+                                not 0 < next_remaining < remaining or revoked):
+                            raise RuntimeError('power stream identity/order invalid')
+                        sequence, remaining, last_live = next_sequence, next_remaining, received
+                    elif line == 'QUALIFICATION POWER REVOKED' or line.endswith(' FAIL') or line == 'QUALIFICATION END':
+                        revoked = True
+                    elif line.startswith('QUALIFICATION POWER') or line == 'QUALIFICATION PASS':
+                        raise RuntimeError('unexpected power protocol record')
+            if ended:
+                if pending:
+                    raise RuntimeError('truncated power stream')
+                break
+        else:
+            raise RuntimeError('capture deadline exceeded')
+        returncode = process.wait(timeout=10)
+        save('end', ssh_returncode=returncode, operator_marked_cut=marked,
+             verdict='INCONCLUSIVE: independent hardware and recovery evidence required')
+        print('STOP: stream ended. Evidence saved; no physical PASS is inferred.', flush=True)
+        return 2
+    except (Exception, KeyboardInterrupt):
+        save('aborted', verdict='INCONCLUSIVE; do not cut')
+        print('STOP: capture aborted. Do not cut; wait for bounded remote cleanup.', file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

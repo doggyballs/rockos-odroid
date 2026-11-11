@@ -27,7 +27,7 @@ MANAGEMENT = 'rockos-management.service'
 CONSOLE = ROOT / 'console-visible'
 PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
-ACTIONS = ('status', 'qualify', 'qualify-crash', 'restart', 'stop', 'crash')
+ACTIONS = ('status', 'qualify', 'qualify-crash', 'qualify-power', 'restart', 'stop', 'crash')
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -449,7 +449,14 @@ def status(config):
     states = {name: call(['systemctl', 'show', unit, '--property=ActiveState', '--value']).strip()
               for name, unit in (('prepare', PREPARE), ('seat', SEAT), ('session', SESSION))}
     require(all(value in ('active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading') for value in states.values()))
-    return {'schema_version': 1, 'mode': 'connected-development', 'environment': config['environment'],
+    boot_id = capped('/proc/sys/kernel/random/boot_id', 64).decode('ascii').strip()
+    require(re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot_id))
+    canary = 'rockos-qualification-public-canary-v1'
+    residue = {directory: os.path.lexists(Path(directory) / canary) for directory in
+               ('/run', '/tmp', '/var/tmp', '/home', '/dev/shm',
+                '/run/rockos-chromium', '/run/rockos-chromium-payload')}
+    return {'schema_version': 1, 'boot_id': boot_id, 'public_canary_present': residue,
+            'mode': 'connected-development', 'environment': config['environment'],
             'whole_device_offline_certified': False, 'root_links_down': root_links_down(),
             'management_namespace_isolated': os.readlink('/proc/' + str(pid) + '/ns/net') != os.readlink('/proc/1/ns/net'),
             'kiosk': states, 'qualify_stops_kiosk': True}
@@ -462,14 +469,17 @@ def command(action):
     require(root_links_down())
     with open(ROOT / 'command.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action in ('qualify', 'qualify-crash'):
+        if action in ('qualify', 'qualify-crash', 'qualify-power'):
             print('MANAGEMENT NOTE connected_development_not_device_offline_certification', flush=True)
             print('MANAGEMENT NOTE qualify_stops_kiosk', flush=True)
             termination = 'crash' if action == 'qualify-crash' else 'stop'
-            result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'observer.py'), '--duration', '30',
+            power = action == 'qualify-power'
+            result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'observer.py'),
+                                     *(['--power-hold'] if power else []),
+                                     '--duration', '300' if power else '30',
                                      '--environment', config['environment'], '--termination', termination], env=ENV,
-                                    timeout=150 if config['environment'] == 'vm' else
-                                    (120 if termination == 'crash' else 65))
+                                    timeout=390 if power else (150 if config['environment'] == 'vm' else
+                                    (120 if termination == 'crash' else 65)))
             return result.returncode
         if action in ('stop', 'restart'):
             # Ordered session/seat/preparation stop limits are 10 + 10 + 15s.

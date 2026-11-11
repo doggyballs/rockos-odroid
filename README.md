@@ -194,8 +194,8 @@ ignored: use a client on the same IPv4 subnet. EntropyLab retains its existing
 sandbox and network prohibition. This is **connected development with public
 vectors only**, never whole-device offline certification or a production image.
 
-Only exact SSH commands `status`, `qualify`, `qualify-crash`, `restart`, `stop`
-and `crash` are accepted. There is no shell, PTY, file-transfer, port-forwarding
+Only exact SSH commands `status`, `qualify`, `qualify-crash`, `qualify-power`,
+`restart`, `stop` and `crash` are accepted. There is no shell, PTY, file-transfer, port-forwarding
 or reboot API; command arguments are refused. Commands enter PID1's original
 mount/network namespaces before invoking the shared observer or kiosk service
 operations. Concurrent commands are refused, not queued; do not overlap them.
@@ -205,10 +205,32 @@ and public runtime/payload canaries, then SIGKILLs the observed session main.
 It passively checks dependency cleanup, signal result, process disappearance
 and canary/path removal; failed service cleanup is an error even if files
 disappeared. A rescue stop after a failed assessment cannot turn it into PASS.
-Both qualification commands leave the kiosk stopped; `restart` explicitly
+All qualification commands leave the kiosk stopped; `restart` explicitly
 starts a new session. The shorter `crash` command remains a service-lifecycle
 probe, not the instrumented canary/process qualification. Neither crashes the
 board or management service.
+
+`qualify-power` is a **fixed 300-second public-canary hold**, not a power-cut
+command. It streams boot identity, ordered sequence and remaining time only
+after observing the live confined browser and all seven fixed public canaries.
+Normal expiry, interruption or policy failure revokes the observation and
+cleans up; a completed hold is always **FAIL**, never a physical-power PASS.
+Lost output is failure and must not bypass cleanup. `status` additionally
+reports the kernel `boot_id` and a fixed seven-path Boolean
+`public_canary_present` map, never arbitrary file contents.
+
+The host-side `scripts/capture-power` requires an independently verified
+known-hosts file, authorized identity path and expected boot UUID. It fsyncs
+bounded public records before showing a coordination gate; three ordered
+samples, at most three seconds of conservative age and at least 120 seconds
+remaining are required. Buffered/stale, wrong-boot or malformed evidence must
+not authorize a cut. It neither actuates power nor infers physical success:
+exit2 is INCONCLUSIVE, exit1 aborts. Optional terminal input `CUT` records only
+an already-performed operator attestation. See the bounded deployment,
+power-removal/back-power, unchanged-media and recovery protocol in
+[native qualification evidence](docs/vendor-runtime-smoke.md).
+Do not run this trial on the older accepted image or cut power from a delayed
+chat cue; it requires a separately coordinated new-candidate session.
 
 The server generates its host key only in guest RAM. On **every boot or service
 restart**, verify its full fingerprint through a trusted local path. In this
