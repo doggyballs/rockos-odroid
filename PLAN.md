@@ -214,6 +214,13 @@ Safe baseline acquisition and read-only runtime inventory do not wait for these 
 | P25-NOTICE-02 External notice release packaging | NoticePackaging; Integrator | deterministic archive verified; attribution/legal closure externally blocked | Two930-member/928-input archives matched SHA256 `7200b559eb4de535428353905445f38f437f0b825fb207c3e132a35a5d7cf931`; independent inventory/hash verifier PASS and altered-notice rejection PASS even with recomputed outer checksum. Earlier root MIT notices and LifeHash history retained. Deliverable/evidence: follow-through `notices/`. | Missing exact hex_lit notice, contributor/relicensing scope and initial LifeHash adaptation base require upstream clarification. Request draft UNSENT; no invented grants, application modification, installed-bundle or legal/production approval. D14 unchanged. |
 | P45-POWER-02 Live-canary power-loss preparation | PowerPreparation; Integrator | host preparation verified; coordinated native preflight/cut still unperformed | New public-data candidate SHA256 `6484640d58e64d52e5774ab8da35afb963739fa5294f52e97176d8a0f8daba4d`; fixed300s hold, seven-canary LIVE protocol, strict fsynced host recorder and boot/residue status. Real final-image VM117 checks plus normal38/crash43 PASS; wrong host/boot, disconnect/interruption cleanup, paused transport and expiry exercised. Host protocol12 checks PASS. Durable285,758,132-byte archive fully decompressed/compared and fsynced. Evidence: follow-through `power/`; tracked procedure in `docs/vendor-runtime-smoke.md`. | VM preserved99 LIVE frames but the conservative3s gate stayed closed: measured minimum age bound13.056s under emulation. Native freshness remains unverified; do not relax the threshold or infer physical success. Need coordinated new-SD deployment/preflight, actual back-power exclusion and separate immediate cut/reader/recovery action. No board access, accepted-image/eMMC change or production approval. |
 
+2026-11-11 operator follow-through: the user will handle upstream contact;
+all request drafts remain unsent. Coordinated new-candidate deployment and
+native preflight are authorized, but no specific storage overwrite or
+physical cut has yet been coordinated. Initial read-only host inventory
+shows no USB SD reader/card; waiting for removable-media connection and
+power/back-power arrangement before guarded target preflight.
+
 ## Evidence log
 
 2026-10-25: Plan initialized from observed board sessions and preserved baseline. Historical B01-B05 evidence exists outside Git; it does not certify any new image.
