@@ -2253,9 +2253,12 @@ Safe archive extraction retained the original and rejected unsafe archive
 members through Python's data filter. The extracted compiler and linker
 reported exactly the captured GCC11.3.1 20220604/revision
 `591c0f4b92548e3ae2e8173f4f93984b1c7f62bb` and Linaro Binutils2022.06
-2.37.20220122 identities. Download origin and an independently authenticated
-vendor checksum/signature have not been supplied; version agreement and our
-computed archive digest are not independent authentication.
+2.37.20220122 identities. The operator subsequently confirmed downloading
+the supplied archive from the [ODROID vendor URL](https://dn.odroid.com/toolchains/gcc-linaro-11.3.1-2022.06-x86_64_aarch64-linux-gnu.tar.xz).
+This records operator-reported acquisition provenance; the earlier agent
+HTTP403 remains a historical access failure, not evidence that the URL is
+invalid. No separately authenticated vendor checksum/signature has been
+verified; version agreement and our computed digest do not supply one.
 
 A clean in-tree build used unmodified pinned source
 `1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b` and the original
