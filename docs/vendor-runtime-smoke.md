@@ -2242,3 +2242,65 @@ deploy/authenticate this candidate and establish an actual fresh native gate;
 if it cannot, stop without a cut. `integration-verification.json` links the
 bounded results and explicitly records no board access, physical interruption,
 accepted-image change or production approval.
+
+#### Supplied historical compiler closes SPL/U-Boot reproduction — 2026-11-11
+
+The operator supplied
+`/home/agent/gcc-linaro-11.3.1-2022.06-x86_64_aarch64-linux-gnu.tar.xz`,
+165,174,348 bytes, SHA-256
+`c717b84be0cc518871902d67948cddfbf28035556fe82297397a76b580583eff`.
+Safe archive extraction retained the original and rejected unsafe archive
+members through Python's data filter. The extracted compiler and linker
+reported exactly the captured GCC11.3.1 20220604/revision
+`591c0f4b92548e3ae2e8173f4f93984b1c7f62bb` and Linaro Binutils2022.06
+2.37.20220122 identities. Download origin and an independently authenticated
+vendor checksum/signature have not been supplied; version agreement and our
+computed archive digest are not independent authentication.
+
+A clean in-tree build used unmodified pinned source
+`1e8c8a69135d6ab08976e7bb77bf1dff6c174f2b` and the original
+`odroid_rk3566_defconfig`. Resolved `.config` SHA-256:
+`a18b267518a41ed5865773d4493f00691dfc133e2600797621c11c69528e1187`.
+Observed version metadata was supplied through `UBOOTRELEASE`, with the
+escaped hash used by the vendor's `scripts/setlocalversion`. A retained
+build-only `date` wrapper pins epoch1743994214 with `TZ=Asia/Seoul`, producing
+the captured April7,2025 11:50:14 +0900 timestamp without editing source.
+The original `SOURCE_DATE_EPOCH` rule forces UTC and would not preserve that
+captured timezone. No compiler-warning suppression or source patch was used.
+
+The actual `make -j2 u-boot-nodtb.bin spl/u-boot-spl.bin dtbs` completed
+successfully in45.15 seconds:
+
+| Component | Compared bytes | SHA-256 | Result |
+| --- | ---: | --- | --- |
+| U-Boot executable payload | 1,275,344 | `efaf4cf011a87bfee53b548b6a67f5eada8e35b0d61d6ad212a1222f3c8b4a3a` | Full byte equality |
+| SPL captured sector extent | 253,952 | `57394fa8c290d515bf171deab92817a54ecd42783fc5c54eefd71019a500d3cb` | Full byte equality after explicit sector padding |
+| Bootloader FIT DTB | 14,500 | `11938f6df3597f928f4aeb9fd0e78590bb20068732d3d4162ef93bab2e330e15` | Full byte equality |
+
+The rebuilt SPL itself is253,732 bytes, SHA-256
+`8a8b12fa0bd37328ea327574e1a19b4888abeb26fdaf2b7e96ba4c4996cfd4aa`.
+All bytes match the captured prefix; the remaining220 captured bytes are
+zero and exactly complete its512-byte sector alignment. Padding is explicit,
+not a claim that raw SPL and its larger captured extent have equal lengths.
+All13,784 original archive source entries, including symlink targets, were
+checked unchanged after compilation.
+
+Initial failures remain visible: an unescaped hash in the command-line
+banner broke the vendor's shell generation rule; using its existing escaping
+fixed this. The first successful out-of-tree build embedded33 absolute source
+paths in U-Boot and8 in SPL, changing string/data layout and hashes. A fresh
+in-tree build removed that difference without patching source or postprocessing
+executable bytes. The failed/mismatching logs, commands and comparison records
+are retained alongside the successful reconstruction.
+
+Evidence under `artifacts/provenance-followthrough-20261111/bootloader/`:
+`supplied-toolchain-verification.json`, `historical-in-tree-inputs.json`,
+`historical-in-tree-build.log`, `historical-in-tree-result.json` and
+`historical-firmware-reproduction.json`, plus the source/build outputs and
+clock wrapper. This supersedes the earlier missing-compiler/executable-
+reproduction blocker. It does not reproduce complete IDB/FIT containers,
+bootstrap/authenticate the compiler, rebuild DDR/ATF/OP-TEE from source,
+resolve redistribution terms or approve production. The vendor request is
+narrowed accordingly and remains unsent for the operator to handle.
+No firmware execution, board access, flashing or accepted-image change;
+the additional physical power-loss test remains explicitly deferred.
