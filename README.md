@@ -194,7 +194,7 @@ ignored: use a client on the same IPv4 subnet. EntropyLab retains its existing
 sandbox and network prohibition. This is **connected development with public
 vectors only**, never whole-device offline certification or a production image.
 
-Only exact SSH commands `status`, `qualify`, `qualify-crash`, `qualify-power`,
+Only exact SSH commands `status`, `camera`, `qualify`, `qualify-crash`, `qualify-power`,
 `restart`, `stop` and `crash` are accepted. There is no shell, PTY, file-transfer, port-forwarding
 or reboot API; command arguments are refused. Commands enter PID1's original
 mount/network namespaces before invoking the shared observer or kiosk service
@@ -209,6 +209,19 @@ All qualification commands leave the kiosk stopped; `restart` explicitly
 starts a new session. The shorter `crash` command remains a service-lifecycle
 probe, not the instrumented canary/process qualification. Neither crashes the
 board or management service.
+
+`camera` returns a bounded USB/V4L2 inventory without stopping the kiosk.
+It reports USB VID/PID and printable manufacturer/product descriptors, plus
+advertised formats, frame sizes and intervals for USB-backed capture nodes.
+It does not read USB serial numbers, capture frames, select formats, load
+drivers or grant the browser access. USB presence alone is not working-camera
+evidence. Empty video lists, errors and truncation are reported explicitly;
+continuous/stepwise size ranges include only labelled endpoint interval samples.
+Limits are 32 USB devices, 8 video-node opens, 8 entries per enumeration and
+a 64-KiB response. Device work has a five-second worker deadline; a stuck
+kernel ioctl can outlive termination, so a separate worker lock prevents
+additional device workers from accumulating. This command requires a newly
+built diagnostic image; older installed management images do not gain it.
 
 `qualify-power` is a **fixed 300-second public-canary hold**, not a power-cut
 command. It streams boot identity, ordered sequence and remaining time only
@@ -270,6 +283,9 @@ must not wait on reverse shutdown ordering. The handoff still completes before
 seatd/Cage starts; failures are not hidden with asynchronous stops or longer
 service stop timeouts.
 
+The fixed `camera` command is also exercised over real SSH while the same
+Chromium process remains running; QEMU's absent camera is reported honestly,
+and argument/shell variants are refused. This does not test a physical camera.
 
 The VM runner uses real SSH, pins the host key from its trusted serial pipe,
 checks authentication/command denials and kiosk lifecycle operations, and invokes

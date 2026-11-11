@@ -69,6 +69,45 @@ def vt_state():
     return mode, active
 
 def display_record(label):
+    if label in ('camera-before', 'camera-after'):
+        states = subprocess.check_output(
+            ['systemctl', 'show', *UNITS, '--property=ActiveState', '--value'],
+            timeout=5).split()
+        check(states == [b'active'] * len(UNITS))
+        root = Path('/sys/fs/cgroup/system.slice/rockos-kiosk-session.service')
+        browsers = []
+        groups = list(root.rglob('cgroup.procs'))
+        check(len(groups) <= 64)
+        for group in groups:
+            with group.open('rb') as stream:
+                raw = stream.read(16385)
+            check(len(raw) <= 16384)
+            pids = raw.splitlines()
+            check(len(pids) <= 512)
+            for value in pids:
+                proc = Path('/proc') / str(int(value))
+                try:
+                    if os.readlink(proc / 'exe') != '/usr/lib/chromium/chromium':
+                        continue
+                    if not (proc / 'root/home/kiosk/confinement.json').is_file():
+                        continue
+                    with (proc / 'stat').open('rb') as stream:
+                        identity = stream.read(8193)
+                    check(len(identity) <= 8192)
+                    fields = identity.rsplit(b')', 1)[1].split()
+                    if fields[0] in (b'Z', b'X'):
+                        continue
+                    browsers.append([int(value), int(fields[19])])
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+        check(bool(browsers))
+        # Chromium has multiple real processes; command-line formatting is not
+        # a reliable uniqueness predicate. Track the oldest live executable
+        # with the same confinement-report gate used by qualify-sd-vm.
+        identity = min(browsers, key=lambda item: (item[1], item[0]))
+        print('MANAGEMENT VM DISPLAY ' + json.dumps(
+            {'label': label, 'browser_identity': identity}, separators=(',', ':')), flush=True)
+        return
     ready_path = Path('/run/rockos-management/ready.json')
     original = None
     try:
@@ -156,7 +195,8 @@ try:
     settings[6][termios.VTIME] = 0
     termios.tcsetattr(channel, termios.TCSANOW, settings)
     pending = b''
-    labels = {'active-initial', 'active-qualified', 'active-restarted', 'active-crashed',
+    labels = {'camera-before', 'camera-after',
+              'active-initial', 'active-qualified', 'active-restarted', 'active-crashed',
               'stopped-explicit', 'stopped-persistent', 'stopped-final',
               'unavailable-missing', 'unavailable-stale'}
     displayed = set()
@@ -252,7 +292,8 @@ class Serial:
                     try:
                         record = json.loads(line.removeprefix('MANAGEMENT VM DISPLAY '))
                         label = record['label']
-                        require(label in {'active-initial', 'active-qualified', 'active-restarted',
+                        require(label in {'camera-before', 'camera-after',
+                                          'active-initial', 'active-qualified', 'active-restarted',
                                           'active-crashed', 'stopped-explicit', 'stopped-persistent', 'stopped-final',
                                           'unavailable-missing', 'unavailable-stale'}
                                 and label not in self.displays, 'Invalid display record')
@@ -499,6 +540,36 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
 
     kiosk_state('initial-kiosk-active', True)
     display('active-initial')
+    before_camera = status()
+    for label in ('camera-before', 'camera-after'):
+        process.stdin.write((label + '\n').encode('ascii'))
+        process.stdin.flush()
+        serial.wait(lambda: label in serial.displays, process, timeout=60)
+        if label == 'camera-before':
+            camera_started = time.monotonic()
+            camera_response = json.loads(allowed('camera'))
+            check('camera-bounded-duration', time.monotonic() - camera_started < 30)
+    inventory = camera_response.get('camera')
+    check('camera-envelope', camera_response.get('command') == 'camera'
+          and isinstance(inventory, dict))
+    check('camera-no-capture', inventory.get('capture_started') is False)
+    check('camera-qemu-no-video', inventory.get('video_devices') == [])
+    # QEMU may expose USB controllers/input devices; USB presence alone is not
+    # evidence of a camera, and only the USB-backed capture-node list is empty.
+    check('camera-usb-inventory', isinstance(inventory.get('usb_devices'), list)
+          and len(inventory['usb_devices']) <= 32)
+    check('camera-no-inventory-errors', inventory.get('errors') == [])
+    check('camera-not-truncated', inventory.get('truncated') is False)
+    after_camera = status()
+    stable = lambda value: {key: item for key, item in value.items() if key not in ('command', 'camera')}
+    check('camera-status-unchanged',
+          stable(before_camera) == stable(camera_response) == stable(after_camera))
+    check('camera-same-live-browser',
+          serial.displays['camera-before']['browser_identity']
+          == serial.displays['camera-after']['browser_identity'])
+    kiosk_state('camera-kiosk-still-active', True)
+    report['camera_inventory'] = inventory
+    report['camera_browser_identity'] = serial.displays['camera-after']['browser_identity']
     result = ssh_command(port, wrong_client, known, 'status')
     check('wrong-client-key-denied', result.returncode == 255 and b'Permission denied' in result.stderr)
     result = ssh_command(port, client, known, 'status',
@@ -513,6 +584,8 @@ def exercise(process, serial, work, port, client, wrong_client, report, qmp, out
           (b'Host key verification failed' in result.stderr or b'HOST IDENTIFICATION HAS CHANGED' in result.stderr))
     for name, command in (('shell', None), ('arbitrary-command', 'id'), ('command-injection', 'status; id'),
                           ('reboot', 'reboot'), ('scp', 'scp -t /tmp/test'),
+                          ('camera-arguments', 'camera --capture'),
+                          ('camera-injection', 'camera; id'),
                           ('qualify-crash-arguments', 'qualify-crash --duration 1'),
                           ('qualify-crash-termination', 'qualify-crash --termination stop'),
                           ('qualify-crash-environment', 'qualify-crash --environment native'),

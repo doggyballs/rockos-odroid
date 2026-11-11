@@ -2,6 +2,7 @@
 """RAM-only Ethernet development controller. Not device-offline certification."""
 import base64
 import ctypes
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import selectors
 import signal
 import socket
 import stat
@@ -27,8 +29,20 @@ MANAGEMENT = 'rockos-management.service'
 CONSOLE = ROOT / 'console-visible'
 PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
-ACTIONS = ('status', 'qualify', 'qualify-crash', 'qualify-power', 'restart', 'stop', 'crash')
+ACTIONS = ('status', 'camera', 'qualify', 'qualify-crash', 'qualify-power', 'restart', 'stop', 'crash')
 LIBC = ctypes.CDLL(None, use_errno=True)
+CAMERA_BYTES = 65536
+CAMERA_SECONDS = 5
+CAMERA_SCAN_ENTRIES = 256
+CAMERA_USB_DEVICES = 32
+CAMERA_VIDEO_DEVICES = 8
+CAMERA_ENUM_ENTRIES = 8
+# Fixed-size, pointer-free Linux V4L2 UAPI layouts (arm64 and the VM).
+# These are the only device ioctls used by the diagnostic worker.
+CAMERA_QUERYCAP = 0x80685600
+CAMERA_ENUM_FMT = 0xC0405602
+CAMERA_ENUM_FRAMESIZES = 0xC02C564A
+CAMERA_ENUM_FRAMEINTERVALS = 0xC034564B
 
 
 def require(value):
@@ -462,6 +476,322 @@ def status(config):
             'kiosk': states, 'qualify_stops_kiosk': True}
 
 
+class CameraScan:
+    """Bounded descriptor-only worker; stdout is a private record protocol."""
+    def __init__(self):
+        self.truncated = False
+        self.bytes = 0
+        self.errors = 0
+
+    def emit(self, kind, value):
+        body = json.dumps({kind: value}, separators=(',', ':'), ensure_ascii=True) + '\n'
+        # Reserve space for the final marker, parent errors and status envelope.
+        if self.bytes + len(body) > CAMERA_BYTES - 4096:
+            self.truncated = True
+            return False
+        self.bytes += len(body)
+        print(body, end='', flush=True)
+        return True
+
+    def error(self, stage, error=None, device=None, code='io_error'):
+        if self.errors >= 16:
+            self.truncated = True
+            return
+        self.errors += 1
+        value = {'stage': stage, 'code': code}
+        if isinstance(error, OSError):
+            value['errno'] = error.errno
+        if device is not None:
+            value['device'] = device
+        self.emit('error', value)
+
+    def text(self, body):
+        body = body.split(b'\0', 1)[0].rstrip(b'\n')
+        if len(body) > 96:
+            self.truncated = True
+        return ''.join(chr(value) if 32 <= value <= 126 else '?' for value in body[:96])
+
+    def attribute(self, path):
+        # Read only explicitly named sysfs attributes, never serial or uevent.
+        with open(path, 'rb') as stream:
+            return self.text(stream.read(97))
+
+    def entries(self, directory, pattern):
+        found = []
+        try:
+            with os.scandir(directory) as entries:
+                for index, entry in enumerate(entries):
+                    if index == CAMERA_SCAN_ENTRIES:
+                        self.truncated = True
+                        break
+                    if re.fullmatch(pattern, entry.name):
+                        found.append(Path(entry.path))
+        except FileNotFoundError:
+            # No registered USB/video class is a valid no-device result.
+            return []
+        except OSError as error:
+            self.error('sysfs_scan', error)
+        return sorted(found)
+
+    def usb_ancestor(self, path):
+        require(path.is_relative_to('/sys/devices'))
+        for index, ancestor in enumerate((path, *path.parents)):
+            if index == 32:
+                self.truncated = True
+                break
+            if not re.fullmatch(r'(?:usb[0-9]+|[0-9]+-[0-9]+(?:\.[0-9]+)*)', ancestor.name):
+                continue
+            if ((ancestor / 'subsystem').resolve(strict=True) == Path('/sys/bus/usb')
+                    and (ancestor / 'idVendor').is_file() and (ancestor / 'idProduct').is_file()):
+                return ancestor
+        return None
+
+    def usb_devices(self):
+        entries = self.entries('/sys/bus/usb/devices', r'(?:usb[0-9]+|[0-9]+-[0-9]+(?:\.[0-9]+)*)')
+        if len(entries) > CAMERA_USB_DEVICES:
+            self.truncated = True
+        for path in entries[:CAMERA_USB_DEVICES]:
+            try:
+                real = path.resolve(strict=True)
+                require(self.usb_ancestor(real) == real)
+                vendor = self.attribute(real / 'idVendor').lower()
+                product = self.attribute(real / 'idProduct').lower()
+                require(re.fullmatch('[0-9a-f]{4}', vendor) and re.fullmatch('[0-9a-f]{4}', product))
+                value = {'device': path.name, 'vendor_id': vendor, 'product_id': product}
+                for name in ('manufacturer', 'product'):
+                    try:
+                        value[name] = self.attribute(real / name)
+                    except FileNotFoundError:
+                        value[name] = None
+                    except OSError as error:
+                        value[name] = None
+                        self.error('usb_descriptor', error, path.name)
+                if not self.emit('usb_device', value):
+                    return False
+            except (OSError, RuntimeError, ValueError) as error:
+                self.error('usb_device', error, path.name,
+                           'io_error' if isinstance(error, OSError) else 'invalid_descriptor')
+        return True
+
+    def enumerate_ioctl(self, fd, request, length, fields, stage, device):
+        # One extra query detects actual truncation without claiming that a
+        # device with exactly eight entries has an incomplete inventory.
+        for index in range(CAMERA_ENUM_ENTRIES + 1):
+            body = bytearray(length)
+            struct.pack_into('=' + 'I' * (len(fields) + 1), body, 0, index, *fields)
+            try:
+                fcntl.ioctl(fd, request, body, True)
+            except OSError as error:
+                if error.errno != errno.EINVAL:
+                    self.error(stage, error, device)
+                elif index == 0 and request != CAMERA_ENUM_FMT:
+                    self.error(stage, device=device, code='not_enumerated')
+                return
+            if index == CAMERA_ENUM_ENTRIES:
+                self.truncated = True
+                return
+            yield body
+
+    def intervals(self, fd, pixel, width, height, device):
+        result = []
+        for body in self.enumerate_ioctl(fd, CAMERA_ENUM_FRAMEINTERVALS, 52,
+                                         (pixel, width, height), 'frame_intervals', device):
+            kind = struct.unpack_from('=I', body, 16)[0]
+            numbers = struct.unpack_from('=6I', body, 20)
+            if kind == 1:
+                if not numbers[0] or not numbers[1]:
+                    self.error('frame_intervals', device=device, code='invalid_descriptor')
+                    break
+                result.append({'type': 'discrete', 'numerator': numbers[0], 'denominator': numbers[1]})
+            elif kind in (2, 3):
+                if not all(numbers[index] for index in (0, 1, 2, 3)) or (kind == 3 and not numbers[5]):
+                    self.error('frame_intervals', device=device, code='invalid_descriptor')
+                    break
+                fields = (('min', 0), ('max', 2), ('step', 4)) if kind == 3 else (('min', 0), ('max', 2))
+                result.append({'type': 'continuous' if kind == 2 else 'stepwise',
+                               **{name: {'numerator': numbers[index], 'denominator': numbers[index + 1]}
+                                  for name, index in fields}})
+                break
+            else:
+                self.error('frame_intervals', device=device, code='invalid_descriptor')
+                break
+        return result
+
+    def sizes(self, fd, pixel, device):
+        result = []
+        for body in self.enumerate_ioctl(fd, CAMERA_ENUM_FRAMESIZES, 44, (pixel,), 'frame_sizes', device):
+            kind = struct.unpack_from('=I', body, 8)[0]
+            numbers = struct.unpack_from('=6I', body, 12)
+            if kind == 1:
+                width, height = numbers[:2]
+                if not width or not height:
+                    self.error('frame_sizes', device=device, code='invalid_descriptor')
+                    break
+                result.append({'type': 'discrete', 'width': width, 'height': height,
+                               'intervals': self.intervals(fd, pixel, width, height, device)})
+            elif kind in (2, 3):
+                low_w, high_w, step_w, low_h, high_h, step_h = numbers
+                if not (0 < low_w <= high_w and 0 < low_h <= high_h and
+                        (kind == 2 or (step_w and step_h))):
+                    self.error('frame_sizes', device=device, code='invalid_descriptor')
+                    break
+                value = {'type': 'continuous' if kind == 2 else 'stepwise',
+                         **dict(zip(('min_width', 'max_width', 'step_width',
+                                     'min_height', 'max_height', 'step_height'), numbers)),
+                         'interval_samples': []}
+                # A size range is not a list of discrete modes. Explicitly
+                # label endpoint samples; never imply exhaustive intervals.
+                for width, height in dict.fromkeys(((low_w, low_h), (high_w, high_h))):
+                    value['interval_samples'].append({
+                        'width': width, 'height': height,
+                        'intervals': self.intervals(fd, pixel, width, height, device)})
+                result.append(value)
+                break
+            else:
+                self.error('frame_sizes', device=device, code='invalid_descriptor')
+                break
+        return result
+
+    def video_devices(self):
+        count = 0
+        for path in self.entries('/sys/class/video4linux', r'video[0-9]{1,6}'):
+            device = '/dev/' + path.name
+            try:
+                real = path.resolve(strict=True)
+                usb = self.usb_ancestor(real)
+                if usb is None:
+                    continue
+                if count == CAMERA_VIDEO_DEVICES:
+                    self.truncated = True
+                    break
+                # Count candidate opens, not just successful captures: faulty
+                # or metadata-only nodes cannot bypass the work limit.
+                count += 1
+                dev = self.attribute(real / 'dev')
+                require(re.fullmatch(r'[0-9]{1,10}:[0-9]{1,10}', dev))
+                major, minor = map(int, dev.split(':'))
+                require((Path('/sys/dev/char') / dev).resolve(strict=True) == real)
+                fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    info = os.fstat(fd)
+                    require(stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(major, minor))
+                    require(path.resolve(strict=True) == real and self.usb_ancestor(real) == usb
+                            and self.attribute(real / 'dev') == dev)
+                    body = bytearray(104)
+                    fcntl.ioctl(fd, CAMERA_QUERYCAP, body, True)
+                    version, capabilities, device_caps = struct.unpack_from('=3I', body, 80)
+                    effective = device_caps if capabilities & 0x80000000 else capabilities
+                    capture_types = [kind for kind, bit in ((1, 0x1), (9, 0x1000)) if effective & bit]
+                    if not capture_types:
+                        continue
+                    value = {'device': device, 'usb_device': usb.name,
+                             'driver': self.text(body[:16]), 'card': self.text(body[16:48]),
+                             'version': version, 'capabilities': capabilities, 'device_caps': device_caps,
+                             'formats': []}
+                    # Deliberately omit QUERYCAP bus_info (and all USB serial
+                    # attributes). Publish identity before any format ioctl.
+                    if not self.emit('video_device', value):
+                        return
+                    for kind in capture_types:
+                        for body in self.enumerate_ioctl(fd, CAMERA_ENUM_FMT, 64, (kind,), 'formats', device):
+                            flags = struct.unpack_from('=I', body, 8)[0]
+                            pixel = struct.unpack_from('=I', body, 44)[0]
+                            value = {'buffer_type': kind, 'pixel_format': pixel,
+                                     'fourcc': self.text(pixel.to_bytes(4, 'little')),
+                                     'description': self.text(body[12:44]), 'flags': flags,
+                                     'frame_sizes': self.sizes(fd, pixel, device)}
+                            if not self.emit('video_format', {'device': device, 'format': value}):
+                                return
+                finally:
+                    os.close(fd)
+            except (OSError, RuntimeError, ValueError, OverflowError) as error:
+                self.error('video_device', error, device,
+                           'io_error' if isinstance(error, OSError) else 'invalid_descriptor')
+
+    def run(self):
+        # SIGKILL cannot immediately reap an uninterruptible kernel ioctl.
+        # Its worker retains this lock, so later requests cannot pile up more
+        # blocked device workers. The parent never waits indefinitely for it.
+        with open(ROOT / 'camera.lock', 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.error('worker', code='busy')
+                self.truncated = True
+            else:
+                if self.usb_devices():
+                    self.video_devices()
+        print(json.dumps({'complete': True, 'truncated': self.truncated}), flush=True)
+
+
+def camera():
+    report = {'usb_devices': [], 'video_devices': [], 'capture_started': False,
+              'truncated': False, 'errors': []}
+    output = bytearray()
+    failure = None
+    try:
+        worker = subprocess.Popen(['/usr/bin/python3', '-I', str(ROOT / 'controller.py'), 'camera-worker'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV)
+    except OSError:
+        report['truncated'] = True
+        report['errors'].append({'stage': 'worker', 'code': 'unavailable'})
+        return report
+    deadline = time.monotonic() + CAMERA_SECONDS
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(worker.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    failure = 'timeout'
+                    break
+                body = os.read(worker.stdout.fileno(), min(4096, CAMERA_BYTES + 1 - len(output)))
+                if not body:
+                    break
+                output.extend(body)
+                if len(output) > CAMERA_BYTES:
+                    failure = 'output_limit'
+                    break
+    except OSError:
+        failure = 'unavailable'
+    finally:
+        worker.stdout.close()
+        if worker.poll() is None:
+            worker.kill()
+        try:
+            worker.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            failure = failure or 'timeout'
+    complete = False
+    videos = {}
+    for line in bytes(output).split(b'\n')[:-1]:
+        try:
+            record = json.loads(line)
+            if 'usb_device' in record:
+                report['usb_devices'].append(record['usb_device'])
+            elif 'video_device' in record:
+                value = record['video_device']
+                report['video_devices'].append(value)
+                videos[value['device']] = value
+            elif 'video_format' in record:
+                value = record['video_format']
+                videos[value['device']]['formats'].append(value['format'])
+            elif 'error' in record:
+                report['errors'].append(record['error'])
+            elif record.get('complete') is True:
+                complete = True
+                report['truncated'] = record['truncated']
+            else:
+                failure = failure or 'invalid_output'
+        except (ValueError, KeyError, TypeError):
+            failure = failure or 'invalid_output'
+            break
+    if failure or not complete:
+        report['truncated'] = True
+        report['errors'].append({'stage': 'worker', 'code': failure or 'incomplete'})
+    return report
+
+
 def command(action):
     config = identity()
     require(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
@@ -503,7 +833,11 @@ def command(action):
                     and states['session'] in ('inactive', 'failed'))
         report = status(config)
         report['command'] = action
-        print(json.dumps(report, sort_keys=True), flush=True)
+        if action == 'camera':
+            report['camera'] = camera()
+        output = json.dumps(report, sort_keys=True, separators=(',', ':') if action == 'camera' else None)
+        require(action != 'camera' or len(output) < CAMERA_BYTES)
+        print(output, flush=True)
         return 0
 
 
@@ -523,6 +857,12 @@ def main():
     if action == 'command':
         require(len(sys.argv) == 3 and sys.argv[2] in ACTIONS)
         return command(sys.argv[2])
+    if action == 'camera-worker':
+        require(len(sys.argv) == 2 and os.geteuid() == 0)
+        require(os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'))
+        require(os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'))
+        CameraScan().run()
+        return 0
     if action == 'lease':
         require(len(sys.argv) == 3)
         lease(sys.argv[2])

@@ -2359,3 +2359,85 @@ No board access, flashing, physical display/touch or power-cut test occurred.
 Accepted images, application bytes, installer deferral and D14 remain
 unchanged. Deploying this fix requires a separately built and qualified
 image; previously archived images intentionally retain their original bytes.
+
+### USB camera diagnostic candidate — 2026-11-11
+
+Operator supplied the packaging photograph for **Waveshare OV5640 5MP USB
+Camera (B), SKU21635**, then reported connecting it to the ODROID. A read-only
+SSH `status` using the retained pinned host key succeeded: native connected
+development, active preparation/broker/session, isolated management namespace,
+and root links down. That installed controller cannot enumerate USB/video
+devices. The operator selected preparing a separate diagnostic candidate,
+not rebooting, flashing or opening browser camera access.
+
+The exact retained trim3 configuration SHA-256
+`3e8a539b845b046c2eedaa6804f7b124ce1ff4f4db1730d379d03e78d1a77237`
+includes `CONFIG_USB_VIDEO_CLASS=m`, `CONFIG_VIDEO_V4L2=m` and their media/
+videobuf2 dependencies. Existing module reproduction evidence includes
+`uvcvideo.ko`, `videodev.ko` and the videobuf2 modules. This establishes
+configured/built support, not a currently bound driver or working camera.
+
+`scripts/rockos-management` adds only the exact remote action `camera`.
+It retains command serialization and original PID1 namespace checks, reports
+bounded USB VID/PID and printable product/manufacturer descriptors, and queries
+only USB-backed V4L2 capture nodes. Fixed enumerated device paths are opened
+read-only/nonblocking/nofollow and checked against sysfs character-device
+identity. Only QUERYCAP, ENUM_FMT, ENUM_FRAMESIZES and ENUM_FRAMEINTERVALS are
+issued. No serial attribute, image, stream, format-setting, module-loading or
+browser-device operation is included. Range interval results are explicitly
+labelled endpoint samples rather than exhaustive mode lists.
+
+Limits:32 USB records,8 video candidate opens,8 entries per enumeration,
+256 scanned entries per class and64KiB final output. Device work runs in a
+private five-second worker, with bounded reap and a separate nonblocking lock
+so an uninterruptible ioctl cannot accumulate more device workers. Partial
+results, errors and truncation remain visible; absence is not fabricated
+success. Existing kiosk/lifecycle actions and browser confinement are unchanged.
+
+Candidate raw image: `/dev/shm/rockos-m1s-camera-diagnostic-20261111.img`,
+2,298,478,592 bytes, SHA-256
+`210234fe4943cc0d4455be65d6135465fb293631298e912f21f4198e9d949150`.
+Durable archive: `artifacts/rockos-m1s-camera-diagnostic-20261111.img.xz`,
+303,193,332 bytes, SHA-256
+`3754659b31b159b05a3f657070889e0ac620665ab749266d9189ad5bfee582b8`.
+Adjacent image manifest and archive checksum are retained. Complete
+decompression/byte comparison passed; archive, manifest, checksum and parent
+directory were fsynced. Only the boot initramfs/allocation metadata changed;
+source/root/firmware/kernel/DTB/boot-script identities and filesystem checks
+passed. The frozen root intentionally does **not** package the separate
+`b35f9d3` manual-launcher fix; this is a camera diagnostic derivative, not a
+general updated runtime release.
+
+Host smoke:10 checks PASS covering Linux-header ioctl constants/layout,
+enumeration limit boundaries, labelled range endpoints, unsupported/error/
+invalid interval handling, real worker-lock contention, actual subprocess
+timeout with partial USB preservation, and actual output overflow. Descriptor
+responses are synthetic; worker processes/flock and header compilation are real.
+
+Final-image ARM64 QEMU smoke: **130 management checks PASS**, plus38 normal
+and43 forced-crash observer checks, in1890.22 seconds. Real authenticated SSH
+accepted `camera` while the same live Chromium PID/start-time identity and
+kiosk state persisted. No-camera inventory was empty with no errors or
+truncation; argument and shell-injection variants were refused. Existing
+authentication, forwarding denial, confinement, cleanup, console, retained-
+cleanup fault and power-protocol failure cases passed. Source image unchanged.
+No physical power cut occurred; the VM freshness gate did not open.
+
+Early VM failures were in the new observer: duplicate cgroup enumeration and
+an invalid command-line-based assumption that exactly one Chromium process
+would match (actual count8). The final observer uses executable/confinement
+evidence consistent with the existing qualifier, tracking the oldest live
+Chromium PID/start-time before and after the command. Candidate bytes did not
+change during these fixture corrections. An interrupted initial compression
+left no published archive; its partial was removed before the verified retry.
+Failures and bounded diagnoses remain recorded rather than rewritten as passes.
+
+Evidence: `artifacts/camera-diagnostic-20261111/inputs.json`,
+`edge-smoke.json`, `initial-failures.json`, `preservation.json` and
+`final-vm-v3/verdict.json`. Temporary host drivers were removed.
+Native USB detection, actual supported modes, frame capture and QR scanning
+remain **unverified**. Next gate is coordinated RockOS SD deployment after
+fresh reader/card identification, followed by trusted local authentication of
+the new boot's SSH host key and the fixed `camera` command. Preserve eMMC,
+the accepted rollback archive and recovery card; no deployment or reboot was
+performed during this work. Application bytes and D14 remain unchanged.
