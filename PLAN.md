@@ -215,11 +215,13 @@ Safe baseline acquisition and read-only runtime inventory do not wait for these 
 | P45-POWER-02 Live-canary power-loss preparation | PowerPreparation; Integrator | host preparation verified; coordinated native preflight/cut still unperformed | New public-data candidate SHA256 `6484640d58e64d52e5774ab8da35afb963739fa5294f52e97176d8a0f8daba4d`; fixed300s hold, seven-canary LIVE protocol, strict fsynced host recorder and boot/residue status. Real final-image VM117 checks plus normal38/crash43 PASS; wrong host/boot, disconnect/interruption cleanup, paused transport and expiry exercised. Host protocol12 checks PASS. Durable285,758,132-byte archive fully decompressed/compared and fsynced. Evidence: follow-through `power/`; tracked procedure in `docs/vendor-runtime-smoke.md`. | VM preserved99 LIVE frames but the conservative3s gate stayed closed: measured minimum age bound13.056s under emulation. Native freshness remains unverified; do not relax the threshold or infer physical success. Need coordinated new-SD deployment/preflight, actual back-power exclusion and separate immediate cut/reader/recovery action. No board access, accepted-image/eMMC change or production approval. |
 
 2026-11-11 operator follow-through: the user will handle upstream contact;
-all request drafts remain unsent. Coordinated new-candidate deployment and
-native preflight are authorized, but no specific storage overwrite or
-physical cut has yet been coordinated. Initial read-only host inventory
-shows no USB SD reader/card; waiting for removable-media connection and
-power/back-power arrangement before guarded target preflight.
+all request drafts remain unsent. After reviewing the additional test's value
+and hardware requirements, the user explicitly deferred the live-canary
+power-loss test, including its candidate deployment and native preflight.
+The prepared candidate, host verification evidence and procedure are retained
+for a future separately coordinated qualification session. No storage
+overwrite, board access, new boot or physical cut occurred.
+Existing accepted-image results stand; live-canary-at-cut remains untested.
 
 ## Evidence log
 
