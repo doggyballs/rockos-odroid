@@ -506,6 +506,12 @@ Lifecycle fixes found during the run: an `ExecStopPost=systemctl` inside the con
 
 Manual interface: `sudo rockos-chromium check`, `start`, `status`, `stop`; `--root /absolute/runtime/root` overrides the development root. Install the script root-owned and executable; the root must provide Chromium, bubblewrap, Cage, seatd and Python 3, and the host must have the dedicated non-login account. `check` is preflight only; start additionally exercises the in-boundary verifier. An existing Firefox session must be explicitly stopped, not silently displaced. On this Ubuntu host, `check` intentionally rejects the restored piped crash handler. For this qualification only, the original core pattern was saved in `/run`, changed to `/dev/null`, and protected by a timed Firefox/core-policy rollback. Do not bypass this guard or treat the current development host as production-safe.
 
+The manual interface now refuses all actions while the standalone kiosk's
+ownership marker exists, and shares its nonblocking operation lock with
+standalone preparation/cleanup. Use the standalone service controller for
+standalone sessions; manual `stop` must not remove their shared volatile paths.
+Existing installed launchers/images are not upgraded by this source change.
+
 Restoration verified: Firefox/Xorg/window-manager services running, installed and runtime application hashes matched, `MOZ_USE_XINPUT2=1` preserved, stock warning visible on HDMI. Original host core pattern restored byte-for-byte; rollback timer/input helper stopped; temporary probes, diagnostics, canaries, staged launcher and generated unit/payload/socket directories removed. No Chromium processes remained. The root-owned launcher and dedicated account remain for repeat qualification; the candidate root gained Python 3 as a launcher dependency.
 
 Remaining production gates: immutable/reproducible boot image and runtime provenance, system-wide offline policy with no development SSH/credentials, production swap/hibernation/core/logging policy, power-loss/residue and sustained-load testing, controlled transfer-media import/export, full workflow and physical qualification under the final image, and the independent contradictory nonce-verdict defect in the upstream application. Transfer media remain inaccessible; this session does not accept a usable removable-media workflow or certify the appliance for real secrets.
@@ -2307,3 +2313,49 @@ resolve redistribution terms or approve production. The vendor request is
 narrowed accordingly and remains unsent for the operator to handle.
 No firmware execution, board access, flashing or accepted-image change;
 the additional physical power-loss test remains explicitly deferred.
+
+### Manual/standalone cleanup ownership and startup refusal — 2026-11-11
+
+Reproduced a launcher ownership defect in an isolated ARM64 systemd VM:
+with a real standalone Cage/Chromium session running, the actual packaged
+manual `rockos-chromium stop` failed the ownership-preservation assertion.
+The manual command checked only its own differently named units before
+removing payload/seat directories also used by standalone sessions. This is
+a legitimate root-operated command collision, not an unprivileged exploit.
+
+`scripts/rockos-chromium` now uses the standalone `/run/rockos-kiosk.lock`
+with nonblocking exclusive acquisition and refuses commands when
+`/run/rockos-kiosk-owned` exists. It checks ownership before locking to avoid
+unnecessarily contending with standalone teardown, then again under the
+shared lock to close the preparation race. No application bytes, browser
+confinement, standalone service policy or signing requirements changed.
+
+The existing `scripts/qualify-sd-vm` now exercises actual manual-command
+refusal while Chromium is live, busy-lock refusal with public files preserved,
+and successful stale manual-state cleanup after releasing the lock.
+A separate RAM-only fault replaces seatd's readiness post-command with
+`sleep 60`, retaining the real broker and its packaged ten-second startup
+timeout. The VM observed the actual socket, timeout result, no new session
+execution, empty service cgroups, removed owned paths and no automatic
+restart. Subsequent normal startup and forced-Cage-crash recovery passed.
+
+After-fix smoke: **two cold VM boots PASS**, 559.54 seconds total command
+time. Normal cleanup, crash cleanup, restart freshness, cold-canary absence
+and the shared confinement observer also passed. Both reproduction and
+after-fix runs verified the source image remained byte-identical:
+`6c3a41d5bd842f52c970066d26fdc302fc71b594bf2cc56ba3e15f615ff25e73`.
+
+The after-fix run explicitly read-only bound the current launcher from RAM
+over the installed launcher; launcher SHA-256
+`603449703eb86dcacb939cfeeb97ec6ee6996437d09b9d8170c82babb9748a11`.
+This is source-code runtime verification, **not qualification of a newly
+packaged image**. The normal qualifier still tests installed code without
+silently injecting repository sources. Evidence is retained under
+`artifacts/kiosk-hardening-20261111/`: before/after verdicts, serial protocol
+logs, initramfs inputs, the source-overlay manifest and scope record.
+The temporary host drivers were removed after verification.
+
+No board access, flashing, physical display/touch or power-cut test occurred.
+Accepted images, application bytes, installer deferral and D14 remain
+unchanged. Deploying this fix requires a separately built and qualified
+image; previously archived images intentionally retain their original bytes.

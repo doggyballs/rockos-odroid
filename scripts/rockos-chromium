@@ -37,6 +37,11 @@ def active(unit):
     return value in ('active', 'activating', 'deactivating', 'reloading')
 
 
+def manual_only():
+    if os.path.lexists('/run/rockos-kiosk-owned'):
+        raise RuntimeError('Standalone kiosk owns session paths; use its service controller')
+
+
 def trusted(path, directory=False):
     info = path.lstat()
     valid_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
@@ -314,8 +319,13 @@ def main():
     if os.geteuid() != 0:
         parser.error('run with sudo; browser and compositor run as the dedicated non-login account')
     os.umask(0o022)
-    with open('/run/rockos-chromium.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Do not contend with standalone teardown merely to refuse a manual command.
+    manual_only()
+    with open('/run/rockos-kiosk.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Shared with standalone prepare/cleanup: ownership cannot change after
+        # this check until the complete manual operation releases the lock.
+        manual_only()
         if args.action == 'start':
             start(args.root)
         elif args.action == 'stop':

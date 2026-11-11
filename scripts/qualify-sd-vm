@@ -37,7 +37,7 @@ OVERRIDES = [
     'Installed rockos-kiosk prepare executes unchanged except display() returns /dev/null (no Rockchip DRM)',
     'Session ExecStart uses Cage with installed payload launcher _browser, bypassing HDMI-only output selection',
     'Session WLR_BACKENDS=headless and WLR_HEADLESS_OUTPUTS=1; all other packaged session policy retained',
-    'Actual packaged seatd/ready/cleanup retained; no seat hardware access is exercised',
+    'Actual packaged seatd/cleanup retained; readiness helper replaced only during explicit timeout fault; no seat hardware access is exercised',
     'RAM-only orchestration unit observes PID1 namespace, invokes shared observer and initiates lifecycle checks',
     'Preparation status is routed to serial console; browser and seatd stdout/stderr remain suppressed',
     'Preparation TimeoutStartSec=180 replaces native 30s solely for the unchanged trust walk under TCG',
@@ -67,6 +67,7 @@ print('VM CHECK packaged-preparation PASS', flush=True)
 '''
 
 GUEST = r'''import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -255,6 +256,73 @@ def start():
     command(['systemctl', 'start', SESSION], timeout=200)
     return wait_browser()
 
+def manual_command():
+    return subprocess.run(['/usr/bin/python3', '/usr/libexec/rockos-chromium', 'stop'],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+
+def manual_refusal_live():
+    pid = wait_browser()
+    payload = Path('/run/rockos-chromium-payload/entropylab.html')
+    marker = Path('/run/rockos-kiosk-owned')
+    before = hashlib.sha256(payload.read_bytes()).hexdigest()
+    check('standalone-ownership-precondition', marker.is_file() and
+          property(SESSION, 'ActiveState') == 'active' and pid in process_ids())
+    result = manual_command()
+    check('manual-stop-preserves-standalone', result.returncode != 0 and
+          payload.is_file() and hashlib.sha256(payload.read_bytes()).hexdigest() == before and
+          marker.is_file() and Path('/run/rockos-chromium-seat/seatd.sock').exists() and
+          pid in process_ids() and property(SESSION, 'ActiveState') == 'active')
+
+def manual_lock_and_cleanup():
+    check('manual-lock-precondition', not any(path.exists() for path in STATE))
+    directories = [Path('/run/rockos-chromium-payload'), Path('/run/rockos-chromium-seat')]
+    for directory in directories:
+        directory.mkdir(mode=0o700)
+    canaries = [directory / CANARY for directory in directories]
+    plant(canaries)
+    # Model another launcher holding the real shared ownership lock, not a mock.
+    with open('/run/rockos-kiosk.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = manual_command()
+        check('manual-stop-refuses-busy-owner', result.returncode != 0 and
+              all(path.is_file() and path.read_bytes() == b'PUBLIC VM QUALIFICATION CANARY v1\n'
+                  for path in canaries))
+    result = manual_command()
+    check('manual-stale-state-cleanup', result.returncode == 0 and
+          not any(path.exists() for path in directories))
+
+def seat_readiness_timeout():
+    dropin = Path('/run/systemd/system/rockos-kiosk-seat.service.d/readiness-fault.conf')
+    dropin.parent.mkdir(exist_ok=True)
+    dropin.write_text('[Service]\nExecStartPost=\nExecStartPost=/bin/sleep 60\n')
+    job = None
+    try:
+        command(['systemctl', 'daemon-reload'])
+        command(['systemctl', 'reset-failed', SESSION, PREPARE, SEAT])
+        previous_start = property(SESSION, 'ExecMainStartTimestampMonotonic')
+        job = subprocess.Popen(['systemctl', 'start', SESSION],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 200
+        socket_seen = False
+        while job.poll() is None and time.monotonic() < deadline:
+            try:
+                socket_seen |= stat.S_ISSOCK(Path('/run/rockos-chromium-seat/seatd.sock').lstat().st_mode)
+            except FileNotFoundError:
+                pass
+            time.sleep(0.25)
+        check('seat-readiness-timeout', job.poll() is not None and job.returncode != 0 and
+              socket_seen and property(SEAT, 'Result') == 'timeout')
+        check('seat-timeout-prevents-browser-start',
+              property(SESSION, 'ExecMainStartTimestampMonotonic') == previous_start and
+              not process_ids(SESSION))
+        clean('seat-timeout-cleanup')
+    finally:
+        if job is not None and job.poll() is None:
+            job.terminate()
+            job.wait(timeout=10)
+        dropin.unlink()
+        command(['systemctl', 'daemon-reload'])
+
 def observe(plant_session=False):
     # Observer writes only its fixed sanitized protocol. No browser log access.
     process = subprocess.Popen(['/usr/bin/python3', '/run/rockos-qualification/observe.py',
@@ -288,9 +356,13 @@ try:
           not any(p.exists() for p in HOST_PATHS))
     if PUBLIC_PSBT:
         public_psbt(wait_browser(), 'cold' if phase == 'restart' else 'initial')
+    if phase == 'lifecycle':
+        manual_refusal_live()
     observe(plant_session=phase == 'lifecycle')
     clean('normal-cleanup')
     if phase == 'lifecycle':
+        manual_lock_and_cleanup()
+        seat_readiness_timeout()
         pid = start()
         check('fresh-after-normal-canaries-absent', not any(p.exists() for p in session_canaries(pid)))
         public_psbt(pid, 'after-normal')
@@ -610,6 +682,13 @@ def run_vm(qemu, libraries, kernel, initrd, image_fd, output, phase, public_psbt
                          'VM CHECK forced-crash-cleanup PASS', 'VM CHECK forced-crash-cleanup-no-restart PASS',
                          'VM CHECK forced-crash-recorded PASS', 'VM CHECK fresh-after-crash-canaries-absent PASS',
                          'VM CHECK cold-canaries-created PASS'})
+        required.update({'VM CHECK manual-stop-preserves-standalone PASS',
+                         'VM CHECK manual-stop-refuses-busy-owner PASS',
+                         'VM CHECK manual-stale-state-cleanup PASS',
+                         'VM CHECK seat-readiness-timeout PASS',
+                         'VM CHECK seat-timeout-prevents-browser-start PASS',
+                         'VM CHECK seat-timeout-cleanup PASS',
+                         'VM CHECK seat-timeout-cleanup-no-restart PASS'})
     else:
         required.add('VM CHECK cold-canaries-absent PASS')
     if public_psbt:
