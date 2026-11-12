@@ -2441,3 +2441,41 @@ fresh reader/card identification, followed by trusted local authentication of
 the new boot's SSH host key and the fixed `camera` command. Preserve eMMC,
 the accepted rollback archive and recovery card; no deployment or reboot was
 performed during this work. Application bytes and D14 remain unchanged.
+
+### Native USB camera detection and advertised modes — 2026-11-12
+
+The fresh read-only SD guard identified the expected unmounted15,931,539,456-
+byte removable card and matching RockOS partition UUIDs, and verified candidate
+SHA-256 `210234fe4943cc0d4455be65d6135465fb293631298e912f21f4198e9d949150`.
+Privileged writing required the operator's local sudo interaction. The operator
+reported the guarded full write/readback **PASS**; this was accepted as reported,
+not rerun. The subsequent local HDMI photograph shows the new boot's stopped
+kiosk management page. The scanned public SSH key's entire SHA256 fingerprint
+matched that photograph before authentication; a separate per-boot known-hosts
+file and strict host-key checking were used.
+
+The actual native fixed `camera` command completed in1.50 seconds:
+
+- USB device `1bcf:c001`, bus path `2-1`, descriptors `USB`/`USB`.
+- Capture node `/dev/video0`, driver `uvcvideo`, card label `USB: USB`.
+- Advertised formats: Motion-JPEG (`MJPG`) and raw YUYV4:2:2 (`YUYV`).
+- MJPEG advertises2592x1944 at up to15fps, and1920x1080 and1280x720 at up
+  to30fps. At1280x720, the returned YUYV intervals advertise up to10fps.
+- No inventory errors. `truncated=true`: enumeration is bounded to eight
+  entries per list, so returned modes are a subset, not an exhaustive list.
+- `capture_started=false`; no frames were acquired or camera settings changed.
+
+These are kernel/driver-advertised modes, **not measured capture throughput**.
+A subsequent authenticated `status` confirmed the same boot, inactive
+preparation/broker/session, isolated management namespace, root links down and
+no fixed public-canary residue. The kiosk was left stopped. No new module
+loading, browser device exposure, application changes or additional deployment
+was performed by the diagnostic commands.
+
+Complete bounded response and local-photo authentication reference are retained
+in `artifacts/camera-diagnostic-20261111/native-camera-20261112.json`; card/image
+preflight is in `sd-preflight.json`. This closes native USB/UVC detection and
+bounded mode enumeration only. Live capture, focus, actual frame rate and
+public-fixture QR decoding remain unverified. MJPEG1280x720 at30fps is an
+advertised candidate for a later bounded capture test, not an accepted operating
+mode or production camera configuration.
