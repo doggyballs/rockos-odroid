@@ -2627,3 +2627,50 @@ Bounds and remaining items:
 - Follow-up: allow kiosk startup to proceed cleanly when no USB camera is
   attached (instead of failing `rockos-kiosk-prepare.service`), and test
   multi-part QR formats and post-scan cleanup on hardware.
+
+### Native M1/M2/M4 dev-shell loop, M5 OSK + QR fixes, and M3 SD|MMC initramfs reboot — 2026-11-29
+
+- **M1 & M4 native SD flash + Ethernet dev loop PASS:** Operator flashed
+  `artifacts/dev-shell-20261128/rockos-m1s-dev-shell-20261128.img`
+  (`bc1e11a63e2cdd757c4570d0b36676f38b991df487fb483143df9365225c4585`) via
+  `scripts/rockos-install` and cold-booted natively on ODROID-M1S Lite
+  (`192.168.1.252`). Persistent Dropbear Ed25519 host key
+  `SHA256:0xeuY2t4KHsYwY3u6N7TDeqQfrS9acU8hZ9BPE7CT8s` matched byte-for-byte;
+  kernel `5.10.198-rockos-trim3`, `ROOT_MOUNT=ro,relatime`, `NET_INTERFACES=lo`
+  in PID 1, `WIFI_BT_MODULES=NONE`, USB camera `/dev/video0` (`optional: true`)
+  granted, and `prepare`/`seat`/`session` all `active`.
+- **Live Ethernet sync (`scripts/rockos-dev-sync`):** Pushed updated
+  `rockos-chromium` (`?osk=1`) and multiple rebuilt `EntropyLab v1.1.1-dev`
+  HTML images directly over Ethernet (`remount,rw` → tar → `remount,ro` →
+  kiosk restart) with zero SD card swaps.
+- **Native camera/QR & touchscreen OSK hardware passes:**
+  - Unplugging/replugging the USB camera mid-session was not picked up by the
+    running `bwrap` sandbox (expected until kiosk restart/reboot); rebooting
+    with the camera attached authorized `/dev/video0`.
+  - Isolated an upstream bug in EntropyLab `src/js/qr-text-scan.js`: Chromium's
+    camera-permission prompt blurred the page and triggered `hodl:conceal`
+    (`reason: "blur"`), immediately stopping the stream (*"The camera is off."*).
+    Implemented the `awaitingCamera` + visible-blur guard (mirroring
+    `qr-psbt-scan.js`) on `doggyballs/entropylab` branch
+    `fix/text-scan-permission-blur` (`ee8db1c2`, 27/27 tests PASS). Operator
+    confirmed the camera bug is fixed on hardware and scanned both **PSBT QR
+    and Seed QR** successfully.
+  - Refined `doggyballs/entropylab` branch `feat/kiosk-osk` (`081b2a2f`, 6/6
+    unit tests PASS) so `#beta-disclaimer-proof` never auto-opens the keypad on
+    `focusin` (preventing the keypad from obscuring the Step 2 prompt digit),
+    opening only on explicit tap/click. Operator confirmed the touchscreen
+    keyboard behaved properly on the Waveshare 1024×600 panel.
+- **M3 `SD|MMC` initramfs native ODROID cold-reboot PASS:** Patched
+  `/dev/mmcblk1p1/initrd.img` on the live ODROID SD over Ethernet with our new
+  `SD|MMC` card-type check (`c40d293a…`), backed up the previous initrd, and
+  rebooted cleanly over SSH (`boot_id` rotated `c41e4221…` → `a4ef4cfa…`;
+  `prepare`/`seat`/`session` all `active`). No eMMC bytes were written yet.
+  Built complete `SD|MMC` dev-shell image
+  `artifacts/m3-sdmmc-dev-20261129/rockos-m1s-dev-sdmmc-20261129.img`
+  (`c21068ab63f5c73a248bce7a3e33e2f86f69438549a7c8f5a8a772942d11be6a`).
+- **M6 clean air-gapped production-candidate image:** Built
+  `artifacts/m6-production-20261129/rockos-m1s-production-v1-rc1-20261129.img`
+  (`5ff5bf69cdceba0d92a750deec9ccbc67f5d6f96893e375660f1253de0899b89`), verified
+  `build-sd-management` refuses to attach dev SSH to it, verified manifest &
+  sidecar via `scripts/rockos-install verify --advanced`, and audited static +
+  ARM64 QEMU runtime air-gap invariants via `scripts/verify-production-image`.

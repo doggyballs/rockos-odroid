@@ -409,7 +409,7 @@ def build(args):
 
 def refresh(args):
     """Replace owned policy/application files without rebuilding pinned packages."""
-    profile = 'standalone-development'
+    profile = args.profile
     pin = json.loads(args.application_pin.read_text())
     data = verified_html(args.html, pin, profile)
     camera = camera_policy(args.camera_policy, profile)
@@ -446,7 +446,7 @@ def refresh(args):
             names[name] = member
         manifest = json.load(archive.extractfile(names[manifest_name]))
         if manifest['profile'] != profile:
-            raise RuntimeError('Refresh requires a pinned standalone-development base')
+            raise RuntimeError(f'Refresh requires a pinned {profile} base (found {manifest["profile"]})')
         old_pin = json.load(archive.extractfile(names['opt/rockos-dev/release.json']))
         if old_pin != manifest['application']:
             raise RuntimeError('Base application metadata mismatch')
@@ -487,6 +487,10 @@ def refresh(args):
                         name.startswith('opt/rockos-dev/releases/')):
                     continue
                 target.addfile(member, source.extractfile(member) if member.isfile() else None)
+            if 'opt/rockos-session' not in names:
+                session_dir = tarfile.TarInfo('./opt/rockos-session')
+                session_dir.type, session_dir.mode = tarfile.DIRTYPE, 0o755
+                target.addfile(session_dir)
             directory = tarfile.TarInfo('./' + release_directory)
             directory.type, directory.mode = tarfile.DIRTYPE, 0o755
             target.addfile(directory)
@@ -523,7 +527,9 @@ def main():
     public.add_argument('--profile', choices=PROFILES, default='runtime')
     public.add_argument('--application-pin', type=Path, default=PIN)
     public.add_argument('--camera-policy', type=Path)
-    update = commands.add_parser('refresh', help='Refresh policy/application in a pinned development tar')
+    update = commands.add_parser('refresh', help='Refresh policy/application in a pinned standalone tar')
+    update.add_argument('--profile', choices=('standalone-development', 'standalone-production'),
+                        default='standalone-development')
     update.add_argument('--base-tar', type=Path, required=True)
     update.add_argument('--base-sha256', required=True)
     update.add_argument('--html', type=Path, required=True)

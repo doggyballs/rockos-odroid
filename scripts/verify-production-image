@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Audit a RockOS M6 standalone-production SD/eMMC image (static + optional ARM64 QEMU boot)."""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import selectors
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE / 'scripts'))
+
+
+def require(cond, msg):
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def debugfs_cat(fs_img, remote_path, work):
+    out = work / ('dump_' + re.sub(r'[^A-Za-z0-9_.-]', '_', remote_path))
+    if out.exists():
+        out.unlink()
+    proc = subprocess.run(
+        ['debugfs', '-R', f'dump {remote_path} {out}', str(fs_img)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not out.exists():
+        return None
+    return out.read_bytes()
+
+
+def debugfs_stat(fs_img, remote_path):
+    proc = subprocess.run(
+        ['debugfs', '-R', f'stat {remote_path}', str(fs_img)],
+        capture_output=True, text=True, check=False,
+    )
+    return proc.stdout if proc.returncode == 0 and 'Inode:' in proc.stdout else None
+
+
+def verify_static(image_path):
+    manifest_path = Path(str(image_path) + '.json')
+    require(manifest_path.is_file(), f'Missing image manifest: {manifest_path}')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    require(manifest.get('runtime_profile') == 'standalone-production',
+            f'Expected standalone-production, got {manifest.get("runtime_profile")}')
+    require(manifest.get('boot_media') == ['SD', 'MMC'],
+            f'Expected SD|MMC boot_media, got {manifest.get("boot_media")}')
+    require('mode' not in manifest, f'Unexpected dev derivative mode: {manifest.get("mode")}')
+
+    with image_path.open('rb') as stream:
+        computed_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    require(computed_sha == manifest['sha256'], 'Image SHA-256 differs from manifest')
+
+    qual = runpy.run_path(str(BASE / 'scripts/build-sd-qualification'))
+    checks = {}
+    with tempfile.TemporaryDirectory(prefix='rockos-prod-audit-', dir='/dev/shm') as td:
+        work = Path(td)
+        boot_img = work / 'boot.ext2'
+        root_img = work / 'root.ext4'
+        with image_path.open('rb') as src:
+            src.seek(16 * 1024 * 1024)
+            boot_img.write_bytes(src.read(128 * 1024 * 1024))
+            src.seek(144 * 1024 * 1024)
+            with root_img.open('wb') as dst:
+                remaining = 2048 * 1024 * 1024
+                while remaining > 0:
+                    chunk = src.read(min(4 * 1024 * 1024, remaining))
+                    require(bool(chunk), 'Truncated root partition')
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+
+        # 1. Inspect boot initramfs
+        initrd = debugfs_cat(boot_img, 'initrd.img', work)
+        require(initrd is not None, 'Missing boot initrd.img')
+        records = qual['unpack_initrd'](initrd)
+        members = {name: body for name, body, _mode, _raw in records}
+        require(not any(n.startswith(('management', 'qualification')) for n in members),
+                'Production initrd must not contain management or qualification files')
+        init_script = members['init']
+        require(b'ro,noload' in init_script, 'Production init must mount root ro,noload')
+        require(b'SD|MMC' in init_script, 'Production init must accept SD|MMC')
+        require('splash/logo.ppm' in members and 'splash/renderer.py' in members,
+                'Missing EntropyLab splash files in initrd')
+        checks['initrd_clean_ro_noload_sdmmc'] = True
+
+        # 2. Inspect root filesystem
+        profile_txt = debugfs_cat(root_img, '/etc/rockos/profile', work)
+        require(profile_txt is not None and profile_txt.strip() == b'standalone-production',
+                'Root /etc/rockos/profile is not standalone-production')
+        require(debugfs_stat(root_img, '/opt/rockos-session') is not None,
+                'Missing /opt/rockos-session bind mount directory')
+
+        journald = debugfs_cat(root_img, '/etc/systemd/journald.conf.d/rockos.conf', work)
+        require(journald is not None and b'Storage=none' in journald,
+                'Production journald must disable persistent/volatile storage (Storage=none)')
+
+        cam_raw = debugfs_cat(root_img, '/etc/rockos/camera.json', work)
+        require(cam_raw is not None, 'Missing /etc/rockos/camera.json')
+        cam = json.loads(cam_raw)
+        require(cam.get('enabled') is True and cam.get('optional') is True,
+                f'Expected optional enabled camera policy, got {cam}')
+
+        chromium = debugfs_cat(root_img, '/usr/libexec/rockos-chromium', work)
+        require(chromium is not None and b'entropylab.html?osk=1' in chromium,
+                'Missing ?osk=1 launch hook in /usr/libexec/rockos-chromium')
+
+        pin_raw = debugfs_cat(root_img, '/opt/rockos-dev/release.json', work)
+        require(pin_raw is not None, 'Missing /opt/rockos-dev/release.json')
+        pin = json.loads(pin_raw)
+        html_bytes = debugfs_cat(root_img, f'/opt/rockos-dev/releases/{pin["release"]}/entropylab.html', work)
+        require(html_bytes is not None and hashlib.sha256(html_bytes).hexdigest() == pin['html_sha256'],
+                'Installed EntropyLab HTML does not match release.json pin')
+
+        # Check no SSH/dropbear binaries or services in rootfs
+        for forbidden in ('/usr/sbin/sshd', '/usr/sbin/dropbear', '/etc/ssh/sshd_config'):
+            require(debugfs_stat(root_img, forbidden) is None,
+                    f'Forbidden SSH file present in production rootfs: {forbidden}')
+
+        # Check zero Wi-Fi/BT kernel modules under /usr/lib/modules/<krel>/kernel/drivers/net/wireless or bluetooth
+        krel = manifest['kernel_release']
+        for forbidden_dir in (
+            f'/usr/lib/modules/{krel}/kernel/drivers/net/wireless',
+            f'/usr/lib/modules/{krel}/kernel/net/wireless',
+            f'/usr/lib/modules/{krel}/kernel/net/mac80211',
+            f'/usr/lib/modules/{krel}/kernel/net/bluetooth',
+            f'/usr/lib/modules/{krel}/kernel/drivers/bluetooth',
+            f'/usr/lib/modules/{krel}/kernel/net/rfkill',
+        ):
+            require(debugfs_stat(root_img, forbidden_dir) is None,
+                    f'Forbidden Wi-Fi/BT module tree present: {forbidden_dir}')
+        checks['rootfs_production_invariants'] = True
+        checks['application_release'] = pin['release']
+        checks['application_html_sha256'] = pin['html_sha256']
+        checks['kernel_release'] = krel
+        checks['image_sha256'] = computed_sha
+    return checks
+
+
+def verify_vm_boot(image_path):
+    """Cold-boot the production image in ARM64 QEMU with a virtual NIC attached
+    and verify air-gap (eth0 DOWN, zero sockets, zero SSH), ro,noload, and optional camera."""
+    vm_mod = runpy.run_path(str(BASE / 'scripts/qualify-sd-vm'))
+    qual = runpy.run_path(str(BASE / 'scripts/build-sd-qualification'))
+    tools = BASE / 'artifacts/standalone-smoke-tools'
+    qemu = vm_mod['regular'](tools / 'usr/bin/qemu-system-aarch64')
+    libraries = tools / 'usr/lib/x86_64-linux-gnu'
+    kernels = list((BASE / 'artifacts/standalone-smoke-kernel/boot').glob('vmlinuz-*'))
+    source_kernel = vm_mod['regular'](kernels[0])
+    mod_root = BASE / 'artifacts/standalone-smoke-kernel/lib/modules' / source_kernel.name.removeprefix('vmlinuz-')
+    modules = vm_mod['module_inputs'](mod_root)
+    busybox = vm_mod['regular'](BASE / 'artifacts/sd-vendor-inputs/busybox-arm64')
+
+    probe_py = '''#!/usr/bin/python3
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+from pathlib import Path
+
+def check(cond, name):
+    if not cond:
+        print(f"PROD_VM_FAIL {name}", flush=True)
+        sys.exit(1)
+
+# 1. Profile & root mount
+check(Path("/etc/rockos/profile").read_text().strip() == "standalone-production", "profile")
+mnt = json.loads(subprocess.check_output(["findmnt", "--json", "--target", "/", "--output", "FSTYPE,OPTIONS"], text=True))["filesystems"][0]
+opts = mnt["options"].split(",")
+check(mnt["fstype"] == "ext4" and "ro" in opts, "root_ro")
+
+# 2. Air-gap: eth0 present (virtio-net) MUST be DOWN, zero sockets listening!
+ifaces = {p.name: int((p / "flags").read_text().strip(), 16) for p in Path("/sys/class/net").iterdir()}
+check("eth0" in ifaces and not (ifaces["eth0"] & 1), f"eth0_down:{ifaces}")
+for proto in ("tcp", "tcp6", "udp", "udp6"):
+    lines = Path("/proc/net/" + proto).read_text().splitlines()[1:]
+    check(not lines, f"no_sockets_{proto}:{lines}")
+
+# 3. No SSH/management/getty active
+for unit in ("ssh.service", "sshd.service", "dropbear.service", "rockos-management.service", "getty@tty1.service"):
+    st = subprocess.check_output(["systemctl", "show", unit, "--property=ActiveState", "--value"], text=True).strip()
+    check(st not in ("active", "activating"), f"unit_inactive_{unit}:{st}")
+
+# 4. No persistent journal directory
+check(not Path("/var/log/journal").exists(), "no_persistent_journal")
+
+# 5. Optional camera returns None when absent
+loader = importlib.machinery.SourceFileLoader("rockos_camera", "/usr/libexec/rockos-camera")
+spec = importlib.util.spec_from_loader(loader.name, loader)
+cam = importlib.util.module_from_spec(spec)
+loader.exec_module(cam)
+check(cam.select() is None, "optional_camera_absent_none")
+
+# 6. Application integrity passes through real rockos-chromium launcher
+loader2 = importlib.machinery.SourceFileLoader("rockos_chromium", "/usr/libexec/rockos-chromium")
+spec2 = importlib.util.spec_from_loader(loader2.name, loader2)
+ch = importlib.util.module_from_spec(spec2)
+loader2.exec_module(ch)
+digest, _ = ch.artifact(profile="standalone-production")
+check(len(digest) == 64, "artifact_integrity")
+
+print("PROD_VM_AUDIT_PASS " + digest, flush=True)
+'''
+    probe_unit = '''[Unit]
+Description=RockOS VM-only production audit probe
+After=local-fs.target systemd-udev-trigger.service systemd-sysctl.service
+Before=rockos-kiosk-prepare.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /run/rockos-prod-audit.py
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=rockos-kiosk.target
+'''
+    with tempfile.TemporaryDirectory(prefix='rockos-prod-vm-', dir='/dev/shm') as td:
+        work = Path(td)
+        init_lines = [
+            '#!/bin/busybox sh',
+            'export PATH=/bin',
+            'mount -t devtmpfs -o nosuid devtmpfs /dev',
+            'mount -t proc -o nosuid,nodev,noexec proc /proc',
+            'mount -t sysfs -o nosuid,nodev,noexec sysfs /sys',
+            'mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=0755 tmpfs /run',
+        ]
+        mod_entries = []
+        for item in modules:
+            src_path = item[0]
+            rel = src_path.relative_to(mod_root).as_posix()
+            mod_entries.append((src_path, rel))
+            init_lines.append(f'insmod /modules/{rel}')
+        init_lines += [
+            'i=0; while [ ! -b /dev/vda2 ] && [ "$i" -lt 30 ]; do sleep 0.2; i=$((i+1)); done',
+            'mount -t ext4 -o ro,noload /dev/vda2 /newroot',
+            '/bin/busybox cp /audit/probe.py /run/rockos-prod-audit.py',
+            '/bin/busybox mkdir -p /run/systemd/system/rockos-kiosk.target.wants',
+            '/bin/busybox cp /audit/rockos-prod-audit.service /run/systemd/system/rockos-prod-audit.service',
+            '/bin/busybox ln -s ../rockos-prod-audit.service /run/systemd/system/rockos-kiosk.target.wants/rockos-prod-audit.service',
+            'mount --move /proc /newroot/proc',
+            'mount --move /sys /newroot/sys',
+            'mount --move /run /newroot/run',
+            'mount --move /dev /newroot/dev',
+            'exec switch_root /newroot /sbin/init',
+        ]
+        entries = {}
+        for d in ('bin', 'dev', 'modules', 'newroot', 'proc', 'run', 'sys', 'audit'):
+            entries[d] = (b'', 0o040755)
+        entries['bin/busybox'] = (busybox.read_bytes(), 0o100755)
+        for app in ('sh', 'mount', 'insmod', 'sleep', 'switch_root', 'cp', 'mkdir', 'ln'):
+            entries[f'bin/{app}'] = (b'busybox', 0o120777)
+        entries['init'] = (('\n'.join(init_lines) + '\n').encode(), 0o100755)
+        entries['audit/probe.py'] = (probe_py.encode(), 0o100600)
+        entries['audit/rockos-prod-audit.service'] = (probe_unit.encode(), 0o100644)
+        for src, rel in mod_entries:
+            for parent in reversed(Path('modules', rel).parents):
+                if str(parent) != '.':
+                    entries.setdefault(str(parent), (b'', 0o040755))
+            entries['modules/' + rel] = (src.read_bytes(), 0o100644)
+        entries['TRAILER!!!'] = (b'', 0o100644)
+        cpio = b''.join(qual['CPIO_ENTRY'](n, b, m, i) for i, (n, (b, m)) in enumerate(entries.items(), 1))
+        vm_initrd = work / 'vm-initrd.img'
+        vm_initrd.write_bytes(gzip.compress(cpio, mtime=0))
+
+        kernel_data = source_kernel.read_bytes()
+        if kernel_data.startswith(b'\x1f\x8b'):
+            kernel_data = gzip.decompress(kernel_data)
+        vm_kernel = work / 'Image'
+        vm_kernel.write_bytes(kernel_data)
+
+        env = dict(os.environ, LD_LIBRARY_PATH=str(libraries))
+        cmd = [
+            str(qemu), '-machine', 'virt', '-cpu', 'cortex-a55', '-smp', '2', '-m', '1024',
+            '-nographic', '-no-reboot', '-monitor', 'none',
+            '-global', 'virtio-mmio.force-legacy=false',
+            '-netdev', 'user,id=net0,restrict=on',
+            '-device', 'virtio-net-device,netdev=net0',
+            '-kernel', str(vm_kernel), '-initrd', str(vm_initrd),
+            '-append', 'console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip',
+            '-drive', f'if=none,id=sd,format=raw,snapshot=on,file={image_path}',
+            '-device', 'virtio-blk-device,drive=sd',
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        try:
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            buf = b''
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f'QEMU exited ({proc.returncode}):\n' + buf.decode('utf-8', 'replace')[-2000:])
+                for key, _ in sel.select(timeout=0.5):
+                    chunk = os.read(key.fileobj.fileno(), 4096)
+                    if chunk:
+                        buf += chunk
+                        text = buf.decode('utf-8', 'replace')
+                        if 'PROD_VM_FAIL ' in text:
+                            raise RuntimeError('Production VM audit failed:\n' + text[-2000:])
+                        m = re.search(r'PROD_VM_AUDIT_PASS ([0-9a-f]{64})', text)
+                        if m:
+                            return {'vm_boot_audit': True, 'verified_html_sha256': m.group(1)}
+            raise RuntimeError('Timed out waiting for PROD_VM_AUDIT_PASS:\n' + buf.decode('utf-8', 'replace')[-2000:])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path)
+    parser.add_argument('--boot-vm', action='store_true', help='Also cold-boot in ARM64 QEMU to verify runtime air-gap')
+    args = parser.parse_args()
+    result = verify_static(args.image.resolve())
+    if args.boot_vm:
+        result.update(verify_vm_boot(args.image.resolve()))
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f'verify-production-image: FAIL: {exc}', file=sys.stderr)
+        sys.exit(1)
