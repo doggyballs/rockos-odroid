@@ -172,6 +172,8 @@ def main():
         return management_initrd(data, manifest, files, dev_shell=dev_shell)
 
     def report_transform(report, source):
+        require(source.get('runtime_profile') == 'standalone-development',
+                'Refusing to attach development SSH management to a non-development image')
         report['qualification'] = (
             'CONNECTED DEVELOPMENT FULL-SSH ONLY; home-LAN iteration image, NOT production'
             if dev_shell else

@@ -28,8 +28,12 @@ esac
 partition=${root_device##*/}
 disk=${partition%p2}
 # MMC block disks do not set GENHD_FL_REMOVABLE, even for physical SD cards.
-# The MMC card type distinguishes SD from eMMC without relying on disk numbering.
-[ "$(cat /sys/class/block/"$disk"/device/type)" = SD ] || fail root-card-type
+# Accept either SD or eMMC (MMC) when its exact image UUID and root identity match.
+card_type=$(cat /sys/class/block/"$disk"/device/type)
+case "$card_type" in
+    SD|MMC) ;;
+    *) fail root-card-type ;;
+esac
 # noload prevents journal replay writes even though the root is mounted ro.
 mount -t ext4 -o ro,noload "$root_device" /newroot || fail root-mount
 [ "$(cat /newroot/etc/rockos/boot-root-uuid)" = "$root_uuid" ] || fail root-identity

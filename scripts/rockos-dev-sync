@@ -6,6 +6,7 @@ Temporarily remounts `/` rw, streams root-owned files via tar over SSH, syncs,
 remounts `/` back to ro, and optionally restarts the kiosk or reboots.
 """
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -126,13 +127,13 @@ def main():
 
     patch_cmd = ''
     if manifest_patch is not None:
-        encoded = json.dumps(manifest_patch)
+        encoded_b64 = base64.b64encode(json.dumps(manifest_patch).encode('utf-8')).decode('ascii')
         patch_cmd = (
-            "python3 -c 'import json; from pathlib import Path; "
-            "p = Path(\"/usr/share/rockos/runtime-manifest.json\"); "
-            "m = json.loads(p.read_text()); "
-            f"u = json.loads({encoded!r}); "
-            "m.update(u); p.write_text(json.dumps(m, indent=2) + \"\\n\")'\n"
+            'python3 -c "import base64, json; from pathlib import Path; '
+            'p = Path(\'/usr/share/rockos/runtime-manifest.json\'); '
+            'm = json.loads(p.read_text()); '
+            f'u = json.loads(base64.b64decode(\'{encoded_b64}\').decode()); '
+            'm.update(u); p.write_text(json.dumps(m, indent=2) + \'\\n\')"\n'
         )
 
     remote_script = (

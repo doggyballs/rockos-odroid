@@ -9,6 +9,7 @@ Air-gapped EntropyLab appliance for **ODROID-M1S Lite 2GB (RK3566, 32GB eMMC)** 
 - [Development plan and V1 roadmap](PLAN.md): active V1 milestones (`M1`–`M6`), decision register, and task ledger.
 - [Agent contract](AGENTS.md): home-LAN fast dev workflow, dev vs. production separation, and safety rules.
 - [Companion installation CLI spec](docs/installer-cli.md): V1 `rockos-install` design for verified SD/eMMC installation (normal + advanced hash/signature inspection).
+- [eMMC installation & recovery](docs/emmc-install.md): single-image SD/eMMC boot architecture, UMS/on-board install steps, and escape hatches.
 - [Application provenance contract](docs/application-provenance.md): unchanged-upstream EntropyLab rule and verification boundaries.
 - [Release verification](docs/release-verification.md): pinned EntropyLab artifact fetch and signature verification workflow.
 - [HDMI display baseline](docs/hdmi-display.md): Waveshare 7inch HDMI LCD (C) hardware, WS170120 touch driver fix, persistence, and rollback.

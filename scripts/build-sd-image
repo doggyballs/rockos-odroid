@@ -83,9 +83,14 @@ def initramfs(inputs, captured, root_uuid, kernel_release, splash_pixels):
     return gzip.compress(b''.join(records), mtime=0)
 
 
-def boot_script(root_uuid):
-    # The vendor distro boot command supplies devtype/devnum. Only that SD is used.
-    text = f'''echo "RockOS DEVELOPMENT: public vectors only; unqualified SD image"
+def boot_script(root_uuid, profile='standalone-development'):
+    # The vendor distro boot command supplies devtype/devnum (works on both SD and eMMC).
+    banner = (
+        'RockOS DEVELOPMENT: public vectors only'
+        if profile == 'standalone-development'
+        else 'RockOS production image'
+    )
+    text = f'''echo "{banner}"
 if test "${{devtype}}" = "mmc"; then
     setenv bootargs "root=UUID={root_uuid} ro rootwait console=ttyFIQ0,1500000 console=tty1 earlycon=uart8250,mmio32,0xfe660000 logo.nologo=1 pci=nomsi net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all module_blacklist=dwav_usb_mt fsck.mode=skip panic=0"
     if load mmc ${{devnum}}:1 ${{kernel_addr_r}} /Image; then
@@ -96,13 +101,14 @@ if test "${{devtype}}" = "mmc"; then
         fi
     fi
 fi
-echo "RockOS boot failed. No script fallback. Power off and remove SD."
+echo "RockOS boot failed. No script fallback. Power off and use recovery SD."
 while true; do sleep 60; done
 '''
     body = struct.pack('>II', len(text.encode()), 0) + text.encode()
     # Standard legacy U-Boot script image: Linux / ARM64 / script / no compression.
+    name = b'RockOS dev boot' if profile == 'standalone-development' else b'RockOS boot'
     header = struct.pack('>7I4B32s', 0x27051956, 0, 0, len(body), 0, 0,
-                         zlib.crc32(body), 5, 22, 6, 0, b'RockOS development SD')
+                         zlib.crc32(body), 5, 22, 6, 0, name)
     crc = zlib.crc32(header)
     header = header[:4] + struct.pack('>I', crc) + header[8:]
     return text, header + body
@@ -144,7 +150,8 @@ def assemble(args):
         inputs[name] = path
     with tarfile.open(inputs['runtime']) as tar:
         runtime = json.load(tar.extractfile('./usr/share/rockos/runtime-manifest.json'))
-        require(runtime['profile'] == 'standalone-development', 'Development profile required')
+        require(runtime['profile'] in ('standalone-development', 'standalone-production'),
+                'Standalone development or production profile required')
         application = runtime['application']
         release = application['release']
         require(isinstance(release, str) and
@@ -189,7 +196,7 @@ def assemble(args):
         shutil.copyfile(dtb, boot / 'rk3566-odroid-m1s.dtb')
         (boot / 'initrd.img').write_bytes(initramfs(inputs, captured, root_uuid, kernel_release,
                                                   splash_pixels))
-        text, script = boot_script(root_uuid)
+        text, script = boot_script(root_uuid, runtime['profile'])
         (boot / 'boot.cmd').write_text(text)
         (boot / 'boot.scr').write_bytes(script)
         bootfs, rootfs = work / 'boot.ext2', work / 'root.ext4'
@@ -225,9 +232,15 @@ def assemble(args):
             copy_region(rootfs, target, ROOT_OFFSET)
             target.flush()
             os.fsync(target.fileno())
-        report = {'schema_version': 1, 'qualification': 'UNQUALIFIED development SD image; native boot and recovery gates remain open',
+        qualification = (
+            'UNQUALIFIED development SD/eMMC image; native boot and recovery gates remain open'
+            if runtime['profile'] == 'standalone-development'
+            else 'UNQUALIFIED production-candidate SD/eMMC image; native sign-off required before real secrets'
+        )
+        report = {'schema_version': 1, 'qualification': qualification,
                   'bytes': image.stat().st_size, 'sha256': digest(image), 'root_uuid': root_uuid,
                   'boot_uuid': boot_uuid, 'mbr_disk_id': f'{disk_id:08x}', 'kernel_release': kernel_release,
+                  'boot_media': ['SD', 'MMC'], 'application': application,
                   'inputs': config, 'runtime_profile': runtime['profile'],
                   'partitions': [{'offset': BOOT_OFFSET, 'bytes': BOOT_SIZE, 'fstype': 'ext2'},
                                  {'offset': ROOT_OFFSET, 'bytes': ROOT_SIZE, 'fstype': 'ext4'}],

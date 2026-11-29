@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Guarded onboard eMMC check/installer to run on the ODROID when booted from SD.
+
+Default is --check (read-only preflight; zero writes).
+Writing requires root, --write --confirm-emmc-wipe, and exact SHA-256 verification
+plus full byte-for-byte readback. Never touches the active SD root device.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+CHUNK = 4 * 1024 * 1024
+BLKGETSIZE64 = 0x80081272
+BLKFLSBUF = 0x1261
+BLKROGET = 0x125e
+
+
+def require(cond, msg):
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def sha256_fd(fd, size):
+    h = hashlib.sha256()
+    off = 0
+    while off < size:
+        data = os.pread(fd, min(CHUNK, size - off), off)
+        require(bool(data), 'Unexpected EOF while hashing image')
+        h.update(data)
+        off += len(data)
+    return h.hexdigest()
+
+
+def active_root_disk():
+    proc = subprocess.run(
+        ['findmnt', '--noheadings', '--output', 'SOURCE', '/'],
+        check=True, capture_output=True, text=True,
+    )
+    src = proc.stdout.strip()
+    m = re.fullmatch(r'/dev/(mmcblk[0-9]+)p[0-9]+', src)
+    require(m is not None, f'Expected SD MMC root device, found: {src}')
+    disk = m.group(1)
+    card_type = (Path('/sys/class/block') / disk / 'device/type').read_text().strip()
+    require(card_type == 'SD', f'Active root {disk} has card type {card_type}, not SD; refusing eMMC install')
+    return disk
+
+
+def inspect_emmc(device_path, image_size):
+    dev = Path(device_path)
+    require(dev.is_absolute() and str(dev.resolve(strict=True)) == device_path,
+            'Use exact canonical path (e.g. /dev/mmcblk0), no symlinks')
+    info = dev.lstat()
+    require(stat.S_ISBLK(info.st_mode), 'Target is not a block device')
+    m = re.fullmatch(r'/dev/(mmcblk[0-9]+)', device_path)
+    require(m is not None, 'Target must be a whole MMC disk (/dev/mmcblkN)')
+    disk = m.group(1)
+    sysfs = Path('/sys/class/block') / disk
+    require((sysfs / 'device/type').read_text().strip() == 'MMC',
+            f'Target {device_path} is not eMMC (device/type != MMC)')
+    require(int((sysfs / 'ro').read_text().strip()) == 0, 'Target eMMC is read-only')
+    size = int((sysfs / 'size').read_text().strip()) * 512
+    require(size >= image_size, f'Target eMMC ({size} bytes) smaller than image ({image_size} bytes)')
+    root_disk = active_root_disk()
+    require(disk != root_disk, 'Target eMMC matches active root disk')
+    # Ensure no partitions of target eMMC are mounted
+    mounts = Path('/proc/self/mountinfo').read_text()
+    require(f'/dev/{disk}' not in mounts, f'Target {device_path} or a partition is currently mounted')
+    return info.st_rdev, size
+
+
+def write_emmc(device_path, src_fd, image_size, expected_sha, expected_rdev):
+    require(os.geteuid() == 0, '--write requires root')
+    target_fd = os.open(device_path, os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(target_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.fstat(target_fd).st_rdev == expected_rdev, 'Target identity changed on open')
+        size = struct.unpack('=Q', fcntl.ioctl(target_fd, BLKGETSIZE64, bytes(8)))[0]
+        ro = struct.unpack('=I', fcntl.ioctl(target_fd, BLKROGET, bytes(4)))[0]
+        require(size >= image_size and ro == 0, 'Opened eMMC size/ro mismatch')
+        off = 0
+        written = hashlib.sha256()
+        while off < image_size:
+            chunk = os.pread(src_fd, min(CHUNK, image_size - off), off)
+            require(bool(chunk), 'Short read from image during write')
+            written.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                n = os.pwrite(target_fd, view, off)
+                require(n > 0, 'Short write to eMMC')
+                off += n
+                view = view[n:]
+        os.fsync(target_fd)
+        fcntl.ioctl(target_fd, BLKFLSBUF)
+        require(written.hexdigest() == expected_sha, 'Image digest changed during write')
+        # Full byte-for-byte readback
+        off = 0
+        readback = hashlib.sha256()
+        while off < image_size:
+            amount = min(CHUNK, image_size - off)
+            exp = os.pread(src_fd, amount, off)
+            act = os.pread(target_fd, amount, off)
+            require(act == exp, f'Readback mismatch at byte {off}; eMMC is incomplete!')
+            readback.update(act)
+            off += amount
+        require(readback.hexdigest() == expected_sha, 'Readback SHA-256 mismatch')
+        print(f'PASS: {off} bytes written to {device_path} and verified byte-for-byte (sha256={expected_sha}).')
+    finally:
+        os.close(target_fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', required=True, type=Path, help='Verified RockOS .img path')
+    parser.add_argument('--sha256', required=True, help='Expected 64-hex SHA-256 of --image')
+    parser.add_argument('--device', default='/dev/mmcblk0', help='Target eMMC device (default: /dev/mmcblk0)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Preflight check only (default)')
+    mode.add_argument('--write', action='store_true', help='Overwrite target eMMC with full readback')
+    parser.add_argument('--confirm-emmc-wipe', action='store_true',
+                        help='Required alongside --write to acknowledge overwriting eMMC')
+    args = parser.parse_args()
+
+    require(re.fullmatch(r'[0-9a-fA-F]{64}', args.sha256), 'Invalid --sha256')
+    expected_sha = args.sha256.lower()
+    require(not args.image.is_symlink() and stat.S_ISREG(args.image.lstat().st_mode),
+            'Image must be a regular non-symlink file')
+    src_fd = os.open(args.image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        image_size = os.fstat(src_fd).st_size
+        require(image_size > 0, 'Empty image')
+        rdev, emmc_size = inspect_emmc(args.device, image_size)
+        computed = sha256_fd(src_fd, image_size)
+        require(computed == expected_sha, f'Image SHA-256 mismatch: expected {expected_sha}, got {computed}')
+        print(f'Image: {args.image} ({image_size:,} bytes, sha256={computed})')
+        print(f'Target eMMC: {args.device} ({emmc_size:,} bytes, type=MMC, unmounted)')
+        if args.write:
+            require(args.confirm_emmc_wipe, '--write also requires --confirm-emmc-wipe')
+            if sys.stdin.isatty():
+                ans = input(f'Type EXACTLY "WIPE {args.device}" to overwrite onboard eMMC: ')
+                require(ans == f'WIPE {args.device}', 'Confirmation did not match')
+            write_emmc(args.device, src_fd, image_size, expected_sha, rdev)
+        else:
+            print('CHECK PASSED: preflight and image SHA-256 verified; no eMMC writes performed.')
+    finally:
+        os.close(src_fd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        print(f'rockos-install-emmc: REFUSED: {exc}', file=sys.stderr)
+        sys.exit(1)
