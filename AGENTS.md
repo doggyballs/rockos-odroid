@@ -1,17 +1,27 @@
 # Agent contract
 
-Read PLAN.md before work; claim stable task IDs in its ledger and record evidence before checking tasks off. Parent /home/agent/doggyballs/AGENTS.md defines GitHub identity when present.
+Read [PLAN.md](PLAN.md) before work; claim tasks in its ledger and record verification evidence before marking milestones complete. Parent `/home/agent/doggyballs/AGENTS.md` defines GitHub identity (`doggyballs`) when present.
 
-- Target ODROID-M1S Lite 2GB with Waveshare 7inch HDMI LCD (C), 1024×600 HDMI video and USB touch (WS170120, 0eef:0005). Vu8S is deferred, not a required display profile. Preserve functioning eMMC Ubuntu development baseline. Independent SD boot remains a development/recovery deliverable; production OS medium is unresolved. Keep system and transfer media separate; consult PLAN.md's decision register before storage/display changes.
-- User-authorized changes only. Never overwrite storage, reboot a shared board, change network access, or rotate credentials without coordination and a rollback path.
-- Standing authorization: continue through the agreed PLAN.md without asking for renewed approval at task, phase or commit checkpoints. This includes reversible development experiments with rollback, verification, documentation and regular focused commits/pushes using the doggyballs alias. A progress report is not a reason to stop.
-- Ask only when an unresolved material decision, inaccessible prerequisite or physical operator action actually blocks the next work. Continue independent unblocked tasks meanwhile. Preserve the storage, recovery, access and credential safeguards above; standing authorization does not authorize arbitrary eMMC overwrites or upstream PR submission/merge.
-- Use public vectors only. No real seeds, keys, wallet backups, passwords or private SSH keys in files, logs, screenshots, commits or tool arguments.
-- Keep firmware/kernel, userspace, and browser changes independently testable. Never diagnose boot stage from absence of HDMI/Ethernet alone.
-- Reuse prior RockOS-Pi conventions after reading them; do not import its entire build tree or unproven hardware claims.
-- Build/download output belongs under ignored artifacts/ or build/. Do not commit captured board images or network-identifying diagnostics.
-- Every behavioral change requires smoke evidence on the affected path. UI requires actual visible board/browser evidence; headless-only evidence must be labelled.
-- One integration owner for shared configuration. Agents report owned paths and verification commands; commits are focused, and PLAN.md remains current.
-- Development builds must be labelled network-enabled and unsuitable for real secrets. Production has no SSH/debug credentials and must satisfy offline/persistence gates.
-- Signature validity is not independent signer authentication. Preserve exact release pins and verification limitations.
-- Preserve EntropyLab's selected upstream artifact byte-for-byte: no UI/logic forks, rebundling, script/style injection or replacement crypto. Version/provenance/installer controls are separate RockOS surfaces; read docs/application-provenance.md. Edge means a resolved immutable commit/artifact with explicit evidence, never silent moving-branch updates.
+## Hardware & V1 Scope
+
+- Target **ODROID-M1S Lite 2GB (RK3566, 32GB eMMC)** with **Waveshare 7inch HDMI LCD (C)** (1024×600 HDMI + USB capacitive touch WS170120, `0eef:0005`), optional **USB keyboard**, and optional **USB UVC camera** (`1bcf:c001`) for QR scanning. Vu8S is deferred.
+- **V1 core deliverables:** minimal kernel (no Wi-Fi/BT code; Ethernet optional / disabled by default in production), SD boot and eMMC installation support, functional touchscreen (+ upstream EntropyLab touchscreen keyboard PR), optional USB keyboard and camera QR support, read-only root with RAM-only volatile session state, EntropyLab boot splash, and the companion installation CLI (`docs/installer-cli.md`).
+- **Keep architecture clean and shippable:** do not let post-V1 hardening (eMMC secure-boot fuses, compiler bootstrapping, in-appliance OTA delta updates) block V1 delivery.
+
+## Fast Development Workflow (Home LAN Presumed Trusted)
+
+- The user's home LAN development environment is presumed secure. Minimize physical SD-card swaps and full-image reflashes.
+- **Prefer live Ethernet + PiKVM iteration:** keep full key-authenticated SSH access (shell, `sudo`, `rsync`/`scp`, `reboot`) on development setups and use PiKVM for visual HDMI checks, screenshots, and remote control. Update scripts, systemd units, configs, HTML pins, and `/boot` artifacts over Ethernet where practical; reserve full SD image flashes for partition/layout changes and clean milestone/production sign-off.
+- **Strict dev vs. production separation:** development builds/sessions may have Ethernet, full SSH, and writable/live-update helpers, and must be clearly labelled development/public-data-only. **Production images** must have no SSH/debug shells/credentials, no Wi-Fi/BT kernel code, Ethernet disabled by default, read-only root, and volatile RAM-only session state.
+
+## Standing Authorization & Safety Boundaries
+
+- **Standing authorization:** continue autonomously through the agreed [PLAN.md](PLAN.md) roadmap without pausing at routine task, phase, or commit checkpoints. Make focused, regular commits/pushes via the `doggyballs` alias and keep `PLAN.md` current.
+- **Ask only when genuinely blocked** by an unresolved product decision, missing credential/access, physical operator action (plugging cables, flipping boot media), or before:
+  - overwriting the working eMMC Ubuntu baseline (preserved via `P05` backup; coordinate before any eMMC write),
+  - writing to host block devices outside a confirmed target SD/UMS device, or
+  - submitting/merging upstream PRs (e.g., the EntropyLab touchscreen keyboard PR).
+- **Public test vectors only:** never put real seeds, keys, wallet backups, passwords, or private SSH keys in files, logs, screenshots, commits, or tool arguments.
+- **Preserve upstream EntropyLab byte-for-byte in RockOS:** no UI/logic forks, rebundling, or script/style injection inside RockOS builds. Application features (like the touchscreen keyboard) belong in proper upstream EntropyLab PRs; RockOS provenance/installer controls live outside EntropyLab (`docs/application-provenance.md`, `docs/installer-cli.md`).
+- **Honest verification:** every behavioral change needs a real smoke test on the affected path (use Ethernet SSH / PiKVM / actual board hardware for UI and boot claims; label QEMU/VM-only checks clearly). Preserve exact release pins and report signature/revocation status honestly without faking independent key authentication.
+- **Keep build/download outputs out of Git:** large images, downloads, and private diagnostics belong under ignored `artifacts/` or `build/`.

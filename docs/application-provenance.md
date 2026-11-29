@@ -86,11 +86,12 @@ Recheck the selected installed artifact before launch. On mismatch, refuse to la
 
 ## Companion installer and advanced verification
 
-User-proposed product direction: a small installer application alongside RockOS, not inside EntropyLab. Start with the connected companion-computer architecture above. Its operating-system support and UI toolkit remain open; do not assume the appliance itself needs network access.
+See [docs/installer-cli.md](installer-cli.md) for the concrete V1 companion installation CLI (`rockos-install`) specification. In V1, `rockos-install` handles release/edge selection, normal and advanced SHA-256/PGP verification, and guarded flashing to SD cards or eMMC media; in-appliance offline delta updates (`P55`) are deferred to Post-V1.
 
-Normal flow: select release or experimental edge, resolve an immutable candidate, show application and RockOS identities separately, run required checks automatically, then prepare an offline update bundle. Optional full OS-media flashing is a separate scope decision and must never be implied by an application-update action.
+Core requirements preserved by `rockos-install`:
 
-Advanced mode exposes the evidence and lets users repeat checks themselves:
+- **Normal flow:** select a tagged release or opt-in commit-pinned experimental edge, show application and RockOS identities separately, run required hash/signature checks automatically, and perform guarded SD/eMMC installation with full readback.
+- **Advanced mode** exposes the evidence and lets users repeat checks themselves:
 
 - Show full expected and computed SHA-256 values, the source of the expected value, the exact file checked and verification time; accept an independently obtained expected hash for comparison.
 - Inspect/export original manifests, detached signatures, public keys and full fingerprints. Run verification against a user-selected isolated keyring; never silently import publisher keys into the user's personal trust store.

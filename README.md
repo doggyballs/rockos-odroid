@@ -1,22 +1,19 @@
 # RockOS ODROID
 
-Offline EntropyLab appliance development for ODROID-M1S Lite 2GB (RK3566).
+Air-gapped EntropyLab appliance for **ODROID-M1S Lite 2GB (RK3566, 32GB eMMC)** with the **Waveshare 7inch HDMI LCD (C)** (1024×600 HDMI + USB capacitive touch).
 
-**Status:** vendor Ubuntu/eMMC baseline and dedicated SSH access work. EntropyLab v1.0.0 runs on the actual board using a development Firefox/Xorg session. The selected Waveshare HDMI/USB-touch display has physical acceptance, including persistent touch after reboot. Chromium is the preferred candidate after bounded functional, physical and confinement qualification. The pinned Debian ARM64 runtime passes QEMU checks, native HDMI/chooser/confinement/session-lifecycle smoke and the exact-stack physical input checklist. Operator noted possible slight input lag after USB hotplug; performance acceptance remains open. Independent RockOS SD boot and production OS acceptance remain open. Vu8S is deferred. This repository is not a production image. Never use real wallet secrets on the network-connected development board.
-
-Standalone development and production-candidate userspace profiles now build
-with explicit startup and filesystem policy. These remain separate from the
-qualified host-launched runtime: native standalone boot, lifecycle and
-whole-appliance offline/persistence acceptance are still required.
+**Status (2026-11-28):** Independent RockOS SD boot is working natively on the ODROID-M1S Lite with the minimal `5.10.198-rockos-trim3` kernel (no Wi-Fi/BT code), pinned Debian trixie ARM64 rootfs, sandboxed Chromium kiosk, Waveshare HDMI + reboot-stable USB touch, USB keyboard hotplug, EntropyLab boot splash, forced-crash cleanup, single-cycle power-loss recovery, and native USB UVC camera capture + public PSBT v1 QR inspection. Current focus is shipping **V1** via the [V1 Shipping Roadmap](PLAN.md#v1-shipping-roadmap--fast-dev-workflow-2026-11-28): fast Ethernet/SSH + PiKVM dev loop, graceful camera-absent startup, eMMC installation alongside SD boot, the [companion installation CLI](docs/installer-cli.md), and the upstream EntropyLab touchscreen keyboard PR (`osk-v1-durable`). Vu8S and hardware-backed eMMC verified boot are deferred to Post-V1. Never use real wallet secrets on development builds.
 
 ## Start here
 
-- [Development plan and task ledger](PLAN.md): phased acceptance gates and multi-agent ownership.
-- [Agent contract](AGENTS.md): safety, coordination and verification rules.
-- [Release verification](docs/release-verification.md): pinned EntropyLab v1.0.0 artifact workflow.
-- [Native vendor runtime smoke](docs/vendor-runtime-smoke.md): observed results, temporary package/session changes, teardown, and remaining acceptance gaps.
-- [Restartable development launcher](docs/development-launcher.md): on the installed board run `sudo rockos-dev start`, `sudo rockos-dev status`, or `sudo rockos-dev stop`. Manual startup after reboot; no boot autostart enabled. Public test data only.
-- [HDMI display baseline](docs/hdmi-display.md): selected Waveshare model, connections, vendor touch-driver conflict, persistence and rollback.
+- [Development plan and V1 roadmap](PLAN.md): active V1 milestones (`M1`–`M6`), decision register, and task ledger.
+- [Agent contract](AGENTS.md): home-LAN fast dev workflow, dev vs. production separation, and safety rules.
+- [Companion installation CLI spec](docs/installer-cli.md): V1 `rockos-install` design for verified SD/eMMC installation (normal + advanced hash/signature inspection).
+- [Application provenance contract](docs/application-provenance.md): unchanged-upstream EntropyLab rule and verification boundaries.
+- [Release verification](docs/release-verification.md): pinned EntropyLab artifact fetch and signature verification workflow.
+- [HDMI display baseline](docs/hdmi-display.md): Waveshare 7inch HDMI LCD (C) hardware, WS170120 touch driver fix, persistence, and rollback.
+- [Native runtime evidence](docs/vendor-runtime-smoke.md): observed hardware trials, camera/QR pass, kernel trims, and remaining V1 checks.
+- [Development launcher & standalone startup](docs/development-launcher.md): vendor-Ubuntu `rockos-dev` launcher and standalone Debian PID-1 kiosk architecture.
 
 The acquisition script verifies and stages the upstream self-contained HTML on the workstation. This command does not install a browser, change board startup, or flash storage:
 
@@ -418,6 +415,6 @@ In **PSBT → PSBT Editor → Upload .psbt File**, select
 See the [acceptance matrix and evidence limits](docs/vendor-runtime-smoke.md#standalone-policyresource-qualification-preparation--2026-11-01).
 
 
-Development uses the existing eMMC Ubuntu installation as a reference. Independent SD boot remains a development/recovery deliverable; the preferred production direction is eMMC with hardware-backed verified boot, conditional on exact-board feasibility and recovery qualification. Target the selected HDMI/USB-touch display, separate system and transfer media, minimal userspace, a sandboxed local browser, read-only system storage, volatile session state, and disabled networking. Vu8S support is deferred. Kernel minimization follows working application and boot acceptance, not vice versa. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the agreed direction, unresolved choices and evidence required to close them.
+V1 targets an air-gapped appliance with a minimal kernel (no Wi-Fi/BT code, Ethernet optional/disabled by default in production), SD boot and eMMC installation support, Waveshare HDMI/USB-touch display (+ upstream EntropyLab touchscreen keyboard PR), optional USB keyboard and USB UVC camera QR scanning, read-only system storage, volatile RAM-only session state, and the companion installation CLI ([docs/installer-cli.md](docs/installer-cli.md)). Vu8S and hardware-backed eMMC verified boot are deferred to Post-V1. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the full decision register.
 
 No project license has been selected yet. Third-party source and binaries retain their own licenses; redistribution review is a release prerequisite.

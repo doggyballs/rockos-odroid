@@ -2590,3 +2590,40 @@ The remaining hardware prerequisite is a coordinated public-data native trial
 to compare cold startup and the unchanged four-second QR deadline on the
 ODROID. Emulated capture, debugger observations and SD preflight do not replace
 that test or authorize flashing. The accepted rollback and eMMC are untouched.
+
+### Native camera/QR trial pass (P43-CAMERA-02) — 2026-11-13 to 2026-11-21
+
+The operator flashed the experimental v3 camera-trial SD image
+(`4d5a4d117188d5d0aa4fb6b7b3bb2e7be594829e883887ad4871e0835807f581`, pinned
+unchanged upstream EntropyLab edge commit
+`5edc4398bc421b762c7de73c2a9a232abba4b62c`, `config/entropylab-camera-trial.json`,
+USB camera policy `1bcf:c001`/`uvcvideo`) to the removable SD card and booted it
+natively on the ODROID-M1S Lite 2GB with the Waveshare 7inch HDMI LCD (C).
+
+Observed native results (operator-confirmed, public data only):
+
+1. **Startup without camera attached (2026-11-13):** Booting with the USB
+   keyboard and touchscreen occupying both USB ports (camera unplugged) caused
+   `rockos-kiosk-prepare.service` to exit with status `1`, preventing seat and
+   browser startup. In this trial build, `scripts/rockos-camera` requires an
+   enabled camera policy to resolve exactly one matching USB capture node at
+   kiosk preparation time rather than degrading gracefully or supporting later
+   hotplug.
+2. **Direct boot, camera capture, and PSBT v1 QR scan (2026-11-13 & 2026-11-21):**
+   Powering on with the USB camera and Waveshare touchscreen connected opened
+   EntropyLab **directly after boot with no reload required** (confirmed
+   2026-11-21). Live camera capture worked, and scanning a **public PSBT v1 QR
+   example** populated the PSBT Inspector and displayed the transaction's inputs
+   and outputs (confirmed 2026-11-13). Neither the QEMU VM's initial blank page
+   nor its four-second QR decoder `TIMEOUT` reproduced on the board.
+
+Bounds and remaining items:
+
+- This is an operator-confirmed native **boot → USB camera capture → public PSBT
+  v1 QR inspection** pass on a development-only, pinned-edge image.
+- It does not establish transaction signing, animated/multi-part UR or PSBT v2
+  QR decoding, camera hotplug, graceful startup when the camera is absent, or
+  production security acceptance.
+- Follow-up: allow kiosk startup to proceed cleanly when no USB camera is
+  attached (instead of failing `rockos-kiosk-prepare.service`), and test
+  multi-part QR formats and post-scan cleanup on hardware.
