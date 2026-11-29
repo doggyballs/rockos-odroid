@@ -74,8 +74,12 @@ def identity():
     for path in (Path('/etc/rockos/profile'), Path('/usr/share/rockos/runtime-manifest.json'), ROOT / 'runtime.json'):
         trusted(path)
     config = json.loads(capped(ROOT / 'runtime.json', 1024))
-    require(config in ({'schema_version': 1, 'environment': 'native', 'interface': 'eth0'},
-                       {'schema_version': 1, 'environment': 'vm', 'interface': 'eth0'}))
+    dev_shell = config.get('dev_shell', False)
+    require(type(dev_shell) is bool)
+    base_config = {k: v for k, v in config.items() if k != 'dev_shell'}
+    require(base_config in ({'schema_version': 1, 'environment': 'native', 'interface': 'eth0'},
+                            {'schema_version': 1, 'environment': 'vm', 'interface': 'eth0'}))
+    config = {**base_config, 'dev_shell': dev_shell}
     require(capped('/etc/rockos/profile', 128).strip() == b'standalone-development')
     runtime = json.loads(capped('/usr/share/rockos/runtime-manifest.json'))
     pin = runtime['application'].get('html_sha256', '')
@@ -282,7 +286,7 @@ def notify(message):
 
 
 def serve():
-    identity()
+    config = identity()
     # A new service invocation must never disturb an existing controller.
     server_lock = open(ROOT / 'server.lock', 'a')
     fcntl.flock(server_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -331,7 +335,10 @@ def serve():
     trusted(home / '.ssh', True)
     home.chmod(0o700)
     auth = home / '.ssh/authorized_keys'
-    auth.write_text('no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,command="/usr/bin/python3 -I /run/rockos-management/controller.py dispatch" ' + ' '.join(public) + '\n')
+    if config.get('dev_shell'):
+        auth.write_text('command="/usr/bin/python3 -I /run/rockos-management/controller.py shell" ' + ' '.join(public) + '\n')
+    else:
+        auth.write_text('no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,command="/usr/bin/python3 -I /run/rockos-management/controller.py dispatch" ' + ' '.join(public) + '\n')
     auth.chmod(0o600)
     for name, replacement in (
             ('passwd', 'root:x:0:0:RockOS development:' + str(home) + ':/bin/sh'),
@@ -390,7 +397,12 @@ def serve():
             time.sleep(0.1)
         address = str(ipaddress.IPv4Address(json.loads(capped(ROOT / 'lease.json', 128))['address']))
         key = ROOT / 'hostkey'
-        call(dynamic('dropbearkey', '-t', 'ed25519', '-f', str(key)))
+        static_key = ROOT / 'static-hostkey'
+        if config.get('dev_shell') and static_key.is_file():
+            trusted(static_key)
+            shutil.copyfile(static_key, key)
+        else:
+            call(dynamic('dropbearkey', '-t', 'ed25519', '-f', str(key)))
         key.chmod(0o600)
         output = call(dynamic('dropbearkey', '-y', '-f', str(key)))
         lines = [line.split() for line in output.splitlines() if line.startswith('ssh-ed25519 ')]
@@ -400,9 +412,14 @@ def serve():
         # Dropbear re-execs its binary for each connection. Loader CLI options
         # do not survive that exec; keep its private dependency path in the
         # daemon environment. Dispatch removes it before entering PID1 mounts.
-        server = subprocess.Popen(dynamic('dropbear', '-F', '-E', '-s', '-j', '-k', '-T', '1', '-I', '240',
-                                           '-p', '0.0.0.0:22', '-r', str(key), '-P', str(ROOT / 'dropbear.pid'),
-                                           '-c', '/usr/bin/python3 -I /run/rockos-management/controller.py dispatch'),
+        if config.get('dev_shell'):
+            dropbear_args = dynamic('dropbear', '-F', '-E', '-s', '-T', '1', '-I', '600',
+                                    '-p', '0.0.0.0:22', '-r', str(key), '-P', str(ROOT / 'dropbear.pid'))
+        else:
+            dropbear_args = dynamic('dropbear', '-F', '-E', '-s', '-j', '-k', '-T', '1', '-I', '240',
+                                    '-p', '0.0.0.0:22', '-r', str(key), '-P', str(ROOT / 'dropbear.pid'),
+                                    '-c', '/usr/bin/python3 -I /run/rockos-management/controller.py dispatch')
+        server = subprocess.Popen(dropbear_args,
                                   env=dict(ENV, LD_LIBRARY_PATH=str(EXEC / 'libraries')),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         children.append(server)
@@ -856,6 +873,31 @@ def main():
         argv = ['nsenter', '--mount=/proc/1/ns/mnt', '--net=/proc/1/ns/net', '--',
                 '/usr/bin/python3', '-I', str(ROOT / 'controller.py'), 'command', original]
         os.execve('/usr/bin/nsenter', argv, ENV)
+    if action == 'shell':
+        # Home-LAN connected development shell (D15). Never present in production.
+        require(len(sys.argv) == 2 and os.geteuid() == 0)
+        trusted(ROOT / 'runtime.json')
+        config = json.loads(capped(ROOT / 'runtime.json', 1024))
+        require(config.get('dev_shell') is True)
+        original = os.environ.get('SSH_ORIGINAL_COMMAND', '')
+        if original in ACTIONS and not os.environ.get('SSH_TTY'):
+            argv = ['nsenter', '--mount=/proc/1/ns/mnt', '--net=/proc/1/ns/net', '--',
+                    '/usr/bin/python3', '-I', str(ROOT / 'controller.py'), 'command', original]
+            os.execve('/usr/bin/nsenter', argv, ENV)
+        shell_env = {
+            'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'LANG': 'C',
+            'LC_ALL': 'C',
+            'HOME': '/root',
+            'TERM': os.environ.get('TERM', 'xterm-256color'),
+        }
+        if original:
+            argv = ['nsenter', '--mount=/proc/1/ns/mnt', '--net=/proc/1/ns/net', '--',
+                    '/bin/sh', '-c', original]
+        else:
+            argv = ['nsenter', '--mount=/proc/1/ns/mnt', '--net=/proc/1/ns/net', '--',
+                    '/bin/sh', '-l']
+        os.execve('/usr/bin/nsenter', argv, shell_env)
     if action == 'command':
         require(len(sys.argv) == 3 and sys.argv[2] in ACTIONS)
         return command(sys.argv[2])

@@ -32,7 +32,13 @@ def main():
     parser.add_argument('--authorized-key', type=Path, required=True)
     parser.add_argument('--keyring', type=Path, default=Path('/usr/share/keyrings/debian-archive-keyring.gpg'))
     parser.add_argument('--work-dir', type=Path, default=Path('/dev/shm'))
+    parser.add_argument('--dev-shell', action='store_true',
+                        help='enable home-LAN full root SSH shell and live-update support (development only)')
+    parser.add_argument('--host-key', type=Path,
+                        help='optional persistent Dropbear ed25519 host key for --dev-shell (generated if missing)')
     args = parser.parse_args()
+    if args.host_key is not None and not args.dev_shell:
+        raise ValueError('--host-key is only valid with --dev-shell')
     if args.output.exists() or args.output.is_symlink():
         raise ValueError('Output must not already exist')
     if args.authorized_key.suffix != '.pub' or not stat.S_ISREG(args.authorized_key.lstat().st_mode):
@@ -146,7 +152,32 @@ def main():
         put('authorized_keys', (' '.join(public[:2]) + '\n').encode())
         for source in sorted((BASE / 'config/management').rglob('*')):
             if source.is_file():
-                put(source.relative_to(BASE / 'config/management').as_posix(), source.read_bytes())
+                rel = source.relative_to(BASE / 'config/management').as_posix()
+                body = source.read_bytes()
+                if args.dev_shell and rel == 'runtime.json':
+                    cfg = json.loads(body)
+                    cfg['dev_shell'] = True
+                    body = (json.dumps(cfg, indent=2) + '\n').encode()
+                elif args.dev_shell and rel == 'units/rockos-management.service':
+                    text = body.decode().replace('TasksMax=48', 'TasksMax=256').replace('MemoryMax=192M', 'MemoryMax=512M')
+                    body = text.encode()
+                put(rel, body)
+        if args.dev_shell and args.host_key is not None:
+            if not args.host_key.exists():
+                qemu = shutil.which('qemu-aarch64-static') or shutil.which('qemu-aarch64')
+                if not qemu:
+                    raise ValueError('Generating a persistent Dropbear host key requires qemu-aarch64-static')
+                args.host_key.parent.mkdir(parents=True, exist_ok=True)
+                loader_files = list((output / 'libraries').glob('ld-linux-*.so*'))
+                if len(loader_files) != 1:
+                    raise ValueError('Could not locate ARM64 ELF loader for dropbearkey')
+                subprocess.run(
+                    [qemu, str(loader_files[0]), '--library-path', str(output / 'libraries'),
+                     str(output / 'bin/dropbearkey'), '-t', 'ed25519', '-f', str(args.host_key)],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                args.host_key.chmod(0o600)
+            put('static-hostkey', args.host_key.read_bytes(), 0o600)
         for release in sorted((work / 'lists').glob('*InRelease')):
             put('provenance/' + release.name, release.read_bytes())
         put('provenance/archive-keyring.gpg', args.keyring.read_bytes())

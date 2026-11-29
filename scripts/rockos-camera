@@ -124,10 +124,13 @@ def select():
             and type(policy.get('enabled')) is bool, 'Invalid camera policy schema')
     if policy == {'schema': 1, 'enabled': False}:
         return None
-    require(policy == POLICY, 'Unsupported camera opt-in policy')
+    optional = policy.get('optional', True)
+    require(type(optional) is bool, 'Invalid camera optional setting')
+    normalized = {k: v for k, v in policy.items() if k != 'optional'}
+    require(normalized == POLICY, 'Unsupported camera opt-in policy')
     trusted(PROFILE)
-    require(PROFILE.read_text().strip() == 'standalone-development',
-            'Camera opt-in requires standalone-development')
+    require(PROFILE.read_text().strip() in ('standalone-development', 'standalone-production'),
+            'Camera opt-in requires a standalone RockOS profile')
     require(os.statvfs(CONFIG).f_flag & os.ST_RDONLY, 'Camera policy must be immutable')
     candidates = []
     for entry in sorted(Path('/sys/class/video4linux').glob('video[0-9]*')):
@@ -140,7 +143,11 @@ def select():
             candidates.append(select_real_node(node))
         except NotCapture:
             continue
-    require(len(candidates) == 1, 'Approved streaming camera absent or ambiguous')
+    if not candidates:
+        if optional:
+            return None
+        raise RuntimeError('Approved streaming camera absent')
+    require(len(candidates) == 1, 'Approved streaming camera ambiguous')
     return candidates[0]
 
 

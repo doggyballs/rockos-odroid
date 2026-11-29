@@ -1,6 +1,6 @@
 # RockOS Installation CLI (`rockos-install`)
 
-Status: **V1 deliverable (specification; implementation tracked in `PLAN.md` under M4 / P54).**
+Status: **V1 CLI implemented in [scripts/rockos-install](../scripts/rockos-install) (tracked in `PLAN.md` under M4 / P54).**
 
 Previously, only high-level provenance requirements for a companion installer were sketched in [application-provenance.md](application-provenance.md) (focused on offline update bundles), and CLI implementation was deferred under `D13`. Under `D15`, the installation CLI is promoted into V1 scope so users have a single, auditable command-line tool to prepare and verify RockOS media.
 

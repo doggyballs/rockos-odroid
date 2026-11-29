@@ -353,7 +353,7 @@ def verify_exec():
     args = ['/usr/bin/chromium', '--ozone-platform=wayland', '--disable-gpu',
             '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
             '--disable-breakpad', '--disable-crash-reporter',
-            '--user-data-dir=/home/kiosk/chromium', '--kiosk', 'file://' + INSIDE + '/entropylab.html']
+            '--user-data-dir=/home/kiosk/chromium', '--kiosk', 'file://' + INSIDE + '/entropylab.html?osk=1']
     os.execv(args[0], args)
 
 

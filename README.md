@@ -23,6 +23,25 @@ python3 scripts/fetch_entropylab.py --gpg required
 
 Requirements: Python 3 and GnuPG; internet access for the initial fetch. Downloads stay in ignored artifacts/. Signatures checked against keys obtained from the same release do not independently authenticate the publishers. See verification documentation for trust limits.
 
+## Companion installation CLI (`rockos-install`)
+
+Use [scripts/rockos-install](scripts/rockos-install) (see [docs/installer-cli.md](docs/installer-cli.md)) to inspect configured EntropyLab pins and local images, verify hashes and detached GPG signatures (normal or `--advanced` view with copyable standalone `sha256sum`/`gpg` commands), list candidate removable USB targets, and perform guarded SD/UMS flashing with byte-for-byte readback via `scripts/flash-sd`:
+
+```sh
+scripts/rockos-install list
+scripts/rockos-install verify --image artifacts/dev-shell-20261128/rockos-m1s-dev-shell-20261128.img --advanced
+scripts/rockos-install devices
+sudo scripts/rockos-install flash --image <image.img> --device /dev/sdX --write
+```
+
+## Fast home-LAN development (`--dev-shell` + `rockos-dev-sync`)
+
+For rapid development on a trusted home LAN without repeated SD card swaps, build a development image with `scripts/prepare-management-payload --dev-shell --host-key artifacts/dev-ssh-hostkey.dropbear` (never present in production images). Once booted, push updated scripts, camera policy, or test EntropyLab HTML directly over Ethernet:
+
+```sh
+scripts/rockos-dev-sync --host 192.168.1.252 --scripts --camera-policy config/camera-trial.json --restart
+```
+
 ## Build the Debian runtime
 
 The default `runtime` profile produces a runtime tar for qualification under

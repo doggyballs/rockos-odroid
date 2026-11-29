@@ -202,9 +202,12 @@ def camera_policy(path, profile):
     policy = json.loads(path.read_text())
     expected = {'schema': 1, 'enabled': True, 'vid': '1bcf',
                 'pid': 'c001', 'driver': 'uvcvideo'}
-    if (profile != 'standalone-development' or policy != expected or
+    optional = policy.get('optional', True)
+    normalized = {k: v for k, v in policy.items() if k != 'optional'}
+    if (profile not in ('standalone-development', 'standalone-production') or
+            normalized != expected or type(optional) is not bool or
             type(policy.get('schema')) is not int or type(policy.get('enabled')) is not bool):
-        raise RuntimeError('Camera trial requires the exact development USB policy')
+        raise RuntimeError('Camera policy requires a standalone profile and approved USB policy')
     return policy
 
 

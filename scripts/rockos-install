@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""RockOS companion installation CLI (V1 — see docs/installer-cli.md).
+
+Inspect, verify (normal and --advanced views), and safely flash RockOS images
+to removable SD cards or USB-attached eMMC targets without modifying upstream
+EntropyLab bytes or handling wallet secrets.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+BASE = Path(__file__).resolve().parent.parent
+CONFIG_DIR = BASE / 'config'
+ARTIFACTS_DIR = BASE / 'artifacts'
+FLASH_SD = BASE / 'scripts/flash-sd'
+CHUNK = 4 * 1024 * 1024
+REJECTED_GPG_STATUS = {
+    'BADSIG', 'ERRSIG', 'EXPSIG', 'EXPKEYSIG', 'REVKEYSIG', 'NO_PUBKEY', 'FAILURE',
+}
+
+
+class InstallError(RuntimeError):
+    """Fail-closed error for verification or target safety violations."""
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as stream:
+        while True:
+            chunk = stream.read(CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def parse_sha256_sidecar(sidecar, target_name):
+    for line in sidecar.read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r'([0-9a-fA-F]{64})\s+\*?(.+)', line)
+        if not match:
+            raise InstallError(f'Malformed SHA-256 sidecar: {sidecar}')
+        if Path(match[2]).name == target_name:
+            return match[1].lower()
+    raise InstallError(f'No matching entry for {target_name} in {sidecar}')
+
+
+def verify_gpg_detached(data_path, sig_path, keyring_path):
+    gpg = shutil.which('gpg')
+    if not gpg:
+        raise InstallError('GnuPG (`gpg`) is required for signature verification')
+    for label, p in (('data', data_path), ('signature', sig_path), ('keyring', keyring_path)):
+        if not p.is_file():
+            raise InstallError(f'Missing {label} file: {p}')
+    with tempfile.TemporaryDirectory(prefix='rockos-install-gpg-') as tmp:
+        home = Path(tmp)
+        home.chmod(0o700)
+        base_cmd = [
+            gpg, '--no-options', '--homedir', str(home), '--batch', '--no-tty',
+            '--no-auto-key-retrieve', '--auto-key-locate', 'clear',
+        ]
+        imported = subprocess.run(
+            base_cmd + ['--import', str(keyring_path)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if imported.returncode != 0:
+            raise InstallError('GnuPG failed to import keyring into isolated homedir')
+        checked = subprocess.run(
+            base_cmd + ['--status-fd', '1', '--verify', str(sig_path), str(data_path)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        valid_signers = []
+        rejected_events = []
+        for line in checked.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 2 or fields[0] != '[GNUPG:]':
+                continue
+            tag = fields[1]
+            if tag in REJECTED_GPG_STATUS:
+                rejected_events.append({'status': tag, 'detail': ' '.join(fields[2:])})
+            elif tag == 'VALIDSIG' and len(fields) >= 11:
+                signing_fp = fields[2]
+                primary_fp = fields[11] if len(fields) >= 12 else signing_fp
+                valid_signers.append({
+                    'primary_fingerprint': primary_fp,
+                    'signing_fingerprint': signing_fp,
+                })
+        ok = (checked.returncode == 0 and not rejected_events and bool(valid_signers))
+        return {
+            'status': 'verified' if ok else 'rejected',
+            'ok': ok,
+            'valid_signers': sorted(valid_signers, key=lambda x: x['primary_fingerprint']),
+            'rejected_events': rejected_events,
+            'keys_independently_authenticated': False,
+            'note': (
+                'Cryptographically valid signatures prove consistency with the supplied keyring, '
+                'not independent real-world publisher identity; offline revocation status may be stale.'
+            ),
+            'reproduce_commands': [
+                'TMPGPG=$(mktemp -d) && chmod 700 "$TMPGPG"',
+                (f'gpg --no-options --homedir "$TMPGPG" --batch --no-auto-key-retrieve '
+                 f'--import {shlex.quote(str(keyring_path))}'),
+                (f'gpg --no-options --homedir "$TMPGPG" --batch --no-auto-key-retrieve '
+                 f'--status-fd 1 --verify {shlex.quote(str(sig_path))} {shlex.quote(str(data_path))}'),
+                'rm -rf "$TMPGPG"',
+            ],
+        }
+
+
+def load_pin_configs():
+    entries = []
+    for name in ('entropylab-release.json', 'entropylab-camera-trial.json'):
+        path = CONFIG_DIR / name
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf-8'))
+            entries.append({
+                'config': str(path),
+                'channel': data.get('channel', 'release'),
+                'release': data.get('release'),
+                'source_commit': data.get('source_commit'),
+                'html_sha256': data.get('html_sha256'),
+                'development_only': bool(data.get('development_only', False)),
+                'published_primary_fingerprints': data.get('published_primary_fingerprints', []),
+            })
+    return entries
+
+
+def discover_local_images():
+    images = []
+    if not ARTIFACTS_DIR.is_dir():
+        return images
+    for path in sorted(ARTIFACTS_DIR.rglob('*.img')):
+        if not path.is_file():
+            continue
+        meta_path = Path(str(path) + '.json')
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        images.append({
+            'path': str(path),
+            'size_bytes': path.stat().st_size,
+            'mode': meta.get('mode', meta.get('runtime_profile', 'unknown')),
+            'kernel_release': meta.get('kernel_release'),
+            'qualification': meta.get('qualification'),
+            'manifest_path': str(meta_path),
+        })
+    return images
+
+
+def verify_artifact(args):
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    expected_sources = []
+    expected_sha = None
+    image_meta = None
+    target_kind = None
+
+    if args.image is not None:
+        target_path = args.image.resolve()
+        target_kind = 'rockos-image'
+        if not target_path.is_file():
+            raise InstallError(f'Image file not found: {target_path}')
+        meta_path = Path(str(target_path) + '.json')
+        if meta_path.is_file():
+            image_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            manifest_sha = image_meta.get('sha256') or image_meta.get('output_sha256')
+            if isinstance(manifest_sha, str) and re.fullmatch(r'[0-9a-fA-F]{64}', manifest_sha):
+                expected_sources.append(('image-manifest', str(meta_path), manifest_sha.lower()))
+        sidecar = Path(str(target_path) + '.sha256')
+        if sidecar.is_file():
+            expected_sources.append(('sha256-sidecar', str(sidecar),
+                                     parse_sha256_sidecar(sidecar, target_path.name)))
+    else:
+        pin_file = CONFIG_DIR / ('entropylab-release.json' if args.channel == 'release'
+                                 else 'entropylab-camera-trial.json')
+        if not pin_file.is_file():
+            raise InstallError(f'Pin config not found: {pin_file}')
+        pin = json.loads(pin_file.read_text(encoding='utf-8'))
+        target_kind = 'entropylab-html'
+        if args.html is not None:
+            target_path = args.html.resolve()
+        elif args.channel == 'release':
+            target_path = (ARTIFACTS_DIR / 'entropylab' / pin['release'] / 'entropylab.html').resolve()
+        else:
+            target_path = (ARTIFACTS_DIR / 'camera-trial-20261112' / 'entropylab.html').resolve()
+        if not target_path.is_file():
+            raise InstallError(f'HTML artifact not found: {target_path} (pass --html PATH or fetch first)')
+        expected_sources.append(('repository-pin', str(pin_file), pin['html_sha256'].lower()))
+        image_meta = {'application': pin}
+
+    if args.expected_sha256:
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', args.expected_sha256):
+            raise InstallError('--expected-sha256 must be a 64-character hex SHA-256 digest')
+        expected_sources.append(('cli-expected-sha256', 'user-argument', args.expected_sha256.lower()))
+
+    if args.manifest:
+        expected_sources.append(('manifest-file', str(args.manifest),
+                                 parse_sha256_sidecar(args.manifest, target_path.name)))
+
+    computed_sha, size_bytes = sha256_file(target_path)
+
+    unique_expected = {val for _, _, val in expected_sources}
+    if len(unique_expected) > 1:
+        raise InstallError(f'Conflicting expected SHA-256 values across sources: {expected_sources}')
+    if unique_expected:
+        expected_sha = next(iter(unique_expected))
+        if computed_sha != expected_sha:
+            raise InstallError(
+                f'SHA-256 MISMATCH for {target_path.name}: expected {expected_sha}, computed {computed_sha}'
+            )
+        digest_status = 'match'
+    else:
+        digest_status = 'unpinned-fingerprint-only'
+
+    gpg_report = None
+    if args.sig or args.keyring:
+        if not (args.sig and args.keyring):
+            raise InstallError('Signature verification requires both --sig and --keyring')
+        sig_target = args.manifest if args.manifest else target_path
+        gpg_report = verify_gpg_detached(sig_target, args.sig.resolve(), args.keyring.resolve())
+        if not gpg_report['ok']:
+            raise InstallError(
+                f'GPG signature verification REJECTED: {gpg_report["rejected_events"] or "no valid signatures"}'
+            )
+
+    reproduce = [f'sha256sum {shlex.quote(str(target_path))}']
+    if gpg_report:
+        reproduce.extend(gpg_report['reproduce_commands'])
+
+    report = {
+        'schema_version': 1,
+        'verified_at_utc': now,
+        'target_kind': target_kind,
+        'file': str(target_path),
+        'size_bytes': size_bytes,
+        'computed_sha256': computed_sha,
+        'expected_sha256': expected_sha,
+        'expected_sources': [
+            {'kind': k, 'source': s, 'sha256': h} for k, s, h in expected_sources
+        ],
+        'digest_status': digest_status,
+        'gpg': gpg_report or {
+            'status': 'not_performed',
+            'ok': None,
+            'keys_independently_authenticated': False,
+            'note': 'No detached signature/keyring passed; pass --sig and --keyring to verify signatures.',
+        },
+        'metadata': image_meta,
+        'reproduce_commands': reproduce,
+    }
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    return report
+
+
+def print_verification(report, advanced=False):
+    print(f'Target:          {report["file"]} ({report["size_bytes"]:,} bytes)')
+    print(f'Type:            {report["target_kind"]}')
+    meta = report.get('metadata') or {}
+    if meta.get('mode') or meta.get('runtime_profile'):
+        print(f'RockOS profile:  {meta.get("runtime_profile") or meta.get("mode")} (mode: {meta.get("mode", "base")})')
+    if meta.get('kernel_release'):
+        print(f'Kernel release:  {meta["kernel_release"]}')
+    app = meta.get('application')
+    if isinstance(app, dict):
+        print(f'EntropyLab:      {app.get("release")} (channel: {app.get("channel", "release")}, commit: {app.get("source_commit", "unknown")})')
+        if app.get('html_sha256'):
+            print(f'HTML SHA-256:    {app["html_sha256"]}')
+    print(f'Digest status:   {report["digest_status"].upper()}')
+    print(f'Computed SHA256: {report["computed_sha256"]}')
+    if report['expected_sha256']:
+        print(f'Expected SHA256: {report["expected_sha256"]}')
+    gpg = report['gpg']
+    print(f'Signature check: {gpg["status"]} (keys_independently_authenticated={gpg["keys_independently_authenticated"]})')
+    if meta.get('qualification'):
+        print(f'Qualification:   {meta["qualification"]}')
+
+    if advanced:
+        print('\n--- Advanced Verification Evidence ---')
+        print(f'Verified at UTC: {report["verified_at_utc"]}')
+        if report['expected_sources']:
+            print('Expected hash sources:')
+            for item in report['expected_sources']:
+                print(f'  - [{item["kind"]}] {item["source"]}: {item["sha256"]}')
+        else:
+            print('Expected hash sources: none (computed fingerprint only; supply --expected-sha256)')
+        if gpg.get('valid_signers'):
+            print('Verified signers:')
+            for s in gpg['valid_signers']:
+                print(f'  - primary={s["primary_fingerprint"]} signing={s["signing_fingerprint"]}')
+        if gpg.get('rejected_events'):
+            print('Rejected GPG events:')
+            for ev in gpg['rejected_events']:
+                print(f'  - {ev["status"]}: {ev["detail"]}')
+        print(f'Trust note:      {gpg["note"]}')
+        print('Independent CLI verification commands:')
+        for cmd in report['reproduce_commands']:
+            print(f'  {cmd}')
+
+
+def list_devices(include_all=False):
+    proc = subprocess.run(
+        ['/usr/bin/lsblk', '--json', '--bytes', '--list', '--output',
+         'NAME,PATH,MAJ:MIN,TYPE,SIZE,RM,RO,TRAN,MODEL,SERIAL,MOUNTPOINTS'],
+        check=True, capture_output=True, text=True,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
+    )
+    rows = json.loads(proc.stdout).get('blockdevices', [])
+    results = []
+    for row in rows:
+        if row.get('type') != 'disk':
+            continue
+        is_usb_rm = (row.get('tran') == 'usb' and row.get('rm') in (True, 1))
+        if not include_all and not is_usb_rm:
+            continue
+        mounts = [m for m in (row.get('mountpoints') or []) if m]
+        # Check partition mounts too
+        prefix = row['name']
+        for other in rows:
+            if other.get('type') == 'part' and str(other.get('name', '')).startswith(prefix):
+                mounts.extend(m for m in (other.get('mountpoints') or []) if m)
+        eligible = (
+            is_usb_rm
+            and row.get('ro') in (False, 0)
+            and (row.get('size') or 0) > 0
+            and bool(row.get('serial'))
+            and not mounts
+        )
+        results.append({
+            'path': row.get('path'),
+            'size_bytes': row.get('size'),
+            'tran': row.get('tran'),
+            'removable': bool(row.get('rm')),
+            'readonly': bool(row.get('ro')),
+            'model': (row.get('model') or '').strip(),
+            'serial': (row.get('serial') or '').strip(),
+            'mounts': mounts,
+            'flash_eligible': eligible,
+        })
+    return results
+
+
+def cmd_list(args):
+    data = {
+        'pins': load_pin_configs(),
+        'local_images': discover_local_images(),
+    }
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print('=== Configured EntropyLab Pins ===')
+    for pin in data['pins']:
+        dev = ' [DEV/EXPERIMENTAL]' if pin['development_only'] else ''
+        print(f'  - {pin["channel"]:7s} {pin["release"]}{dev}')
+        print(f'      commit: {pin["source_commit"]}')
+        print(f'      sha256: {pin["html_sha256"]}')
+        print(f'      config: {pin["config"]}')
+    print('\n=== Local RockOS Disk Images (artifacts/) ===')
+    if not data['local_images']:
+        print('  (none found; build an image or pass --image PATH to verify/flash)')
+    for img in data['local_images']:
+        print(f'  - {img["path"]} ({img["size_bytes"]:,} bytes, mode={img["mode"]}, kernel={img["kernel_release"]})')
+    return 0
+
+
+def cmd_verify(args):
+    report = verify_artifact(args)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_verification(report, advanced=args.advanced)
+    return 0
+
+
+def cmd_devices(args):
+    devices = list_devices(include_all=args.all)
+    if args.json:
+        print(json.dumps(devices, indent=2))
+        return 0
+    if not devices:
+        print('No removable USB block devices detected. Pass --all to inspect all disks.')
+        return 0
+    for d in devices:
+        status = 'READY' if d['flash_eligible'] else 'BLOCKED'
+        mounts = ','.join(d['mounts']) if d['mounts'] else 'none'
+        print(f'{d["path"]:12s} {status:7s} size={d["size_bytes"]:>13d} tran={d["tran"] or "-":4s} '
+              f'serial={d["serial"] or "-":16s} model={d["model"] or "-"} mounts={mounts}')
+    return 0
+
+
+def cmd_flash(args):
+    # Always verify image first (fail closed on digest/signature errors).
+    report = verify_artifact(args)
+    print_verification(report, advanced=args.advanced)
+    print('')
+
+    device_path = args.device
+    expected_size = args.expected_size
+    expected_serial = args.expected_serial
+    if expected_size is None or expected_serial is None:
+        matches = [d for d in list_devices(include_all=True) if d['path'] == device_path]
+        if len(matches) != 1:
+            raise InstallError(f'Device {device_path} not found in lsblk inventory')
+        dev = matches[0]
+        if expected_size is None:
+            expected_size = dev['size_bytes']
+        if expected_serial is None:
+            expected_serial = dev['serial']
+        if not expected_serial:
+            raise InstallError(
+                f'Device {device_path} has no USB serial; pass --expected-serial explicitly or use a USB SD/UMS reader'
+            )
+
+    cmd = [
+        sys.executable, str(FLASH_SD),
+        '--image', str(Path(report['file'])),
+        '--sha256', report['computed_sha256'],
+        '--device', device_path,
+        '--expected-size', str(expected_size),
+        '--expected-serial', expected_serial,
+        '--write' if args.write else '--check',
+    ]
+    print('Delegating to guarded flasher:')
+    print('  ' + ' '.join(shlex.quote(c) for c in cmd))
+    if args.write and os.geteuid() != 0:
+        print('\nWrite mode requires root privileges. Run the command above with `sudo`.', file=sys.stderr)
+        return 2
+    proc = subprocess.run(cmd, check=False)
+    return proc.returncode
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog='rockos-install',
+        description='Verify and safely flash RockOS SD/eMMC images (see docs/installer-cli.md).',
+    )
+    sub = parser.add_subparsers(dest='subcommand', required=True)
+
+    p_list = sub.add_parser('list', help='List configured EntropyLab pins and local RockOS images')
+    p_list.add_argument('--json', action='store_true', help='Output JSON')
+    p_list.set_defaults(func=cmd_list)
+
+    p_dev = sub.add_parser('devices', help='List candidate removable USB target drives (SD / eMMC UMS)')
+    p_dev.add_argument('--all', action='store_true', help='Show all disks, not only removable USB drives')
+    p_dev.add_argument('--json', action='store_true', help='Output JSON')
+    p_dev.set_defaults(func=cmd_devices)
+
+    def add_verify_args(p, require_image=False):
+        if require_image:
+            p.add_argument('--image', required=True, type=Path, help='RockOS .img file to verify and flash')
+        else:
+            target = p.add_mutually_exclusive_group(required=True)
+            target.add_argument('--image', type=Path, help='RockOS .img file to verify')
+            target.add_argument('--channel', choices=('release', 'edge'), help='Configured EntropyLab channel to verify')
+            p.add_argument('--html', type=Path, help='Explicit HTML path when verifying --channel')
+        p.add_argument('--expected-sha256', help='Independently obtained expected SHA-256 hex digest')
+        p.add_argument('--manifest', type=Path, help='SHA256SUMS manifest file')
+        p.add_argument('--sig', type=Path, help='Detached GPG signature (.asc) for --manifest or target file')
+        p.add_argument('--keyring', type=Path, help='Public keyring file for isolated GPG verification')
+        p.add_argument('--advanced', action='store_true', help='Show full verification evidence and standalone CLI commands')
+        p.add_argument('--report', type=Path, help='Write machine-readable JSON verification report')
+
+    p_ver = sub.add_parser('verify', help='Verify a RockOS image or EntropyLab HTML artifact (no disk writes)')
+    add_verify_args(p_ver, require_image=False)
+    p_ver.add_argument('--json', action='store_true', help='Output JSON report')
+    p_ver.set_defaults(func=cmd_verify)
+
+    p_flash = sub.add_parser('flash', help='Verify an image and check or write it to SD / eMMC UMS via scripts/flash-sd')
+    add_verify_args(p_flash, require_image=True)
+    p_flash.add_argument('--device', required=True, help='Canonical target block device path (e.g. /dev/sdb)')
+    p_flash.add_argument('--expected-size', type=int, help='Expected target size in bytes (auto-checked via lsblk if omitted)')
+    p_flash.add_argument('--expected-serial', help='Expected USB reader/UMS serial (auto-checked via lsblk if omitted)')
+    mode = p_flash.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='Verify image and run flash-sd --check only (default)')
+    mode.add_argument('--write', action='store_true', help='Write image with interactive confirmation and full readback')
+    p_flash.set_defaults(func=cmd_flash)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (InstallError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f'rockos-install: REFUSED: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

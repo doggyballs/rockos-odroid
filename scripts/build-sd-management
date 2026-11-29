@@ -78,12 +78,15 @@ def payload(directory):
             'Controller differs from current source')
     require(re.fullmatch(rb'ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?\n?',
                          files['authorized_keys'][0]), 'Expected one plain public Ed25519 key')
-    require(json.loads(files['runtime.json'][0]) ==
+    runtime_cfg = json.loads(files['runtime.json'][0])
+    dev_shell = runtime_cfg.get('dev_shell', False)
+    require(type(dev_shell) is bool and
+            {k: v for k, v in runtime_cfg.items() if k != 'dev_shell'} ==
             {'schema_version': 1, 'environment': 'native', 'interface': 'eth0'},
             'Expected native eth0 management configuration')
     # The manifest is also retained in RAM for exact payload identity/provenance.
     files['manifest.json'] = (manifest_bytes, stat.S_IFREG | 0o600)
-    return files, hashlib.sha256(manifest_bytes).hexdigest()
+    return files, hashlib.sha256(manifest_bytes).hexdigest(), dev_shell
 
 
 def ram_seed(files):
@@ -97,7 +100,7 @@ def ram_seed(files):
     return seed
 
 
-def management_initrd(data, manifest, files):
+def management_initrd(data, manifest, files, dev_shell=False):
     records = SHARED['unpack_initrd'](data)
     members = {name: (body, mode) for name, body, mode, _ in records}
     require('init' in members and 'root-uuid' in members, 'Missing init identity')
@@ -116,6 +119,13 @@ def management_initrd(data, manifest, files):
 /bin/busybox chmod 0700 /run/rockos-management || fail management-mode
 '''
     changed = init.replace(anchor, stage + anchor)
+    if dev_shell:
+        # Allow live `mount -o remount,rw /` over Ethernet during dev iterations
+        # while still booting strictly read-only so kiosk mount-policy checks pass.
+        ro_noload = b'mount -t ext4 -o ro,noload "$root_device" /newroot || fail root-mount\n'
+        ro_only = b'mount -t ext4 -o ro "$root_device" /newroot || fail root-mount\n'
+        require(changed.count(ro_noload) == 1, 'Unsupported root mount line in source init')
+        changed = changed.replace(ro_noload, ro_only)
     # Keep the selected image's branding pixels/renderer, but install the current
     # service policy so older base images cannot reintroduce stop-order cycles.
     replacements = {'init': changed}
@@ -156,14 +166,19 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     args.public_psbt = False
-    files, payload_hash = payload(args.management_dir)
+    files, payload_hash, dev_shell = payload(args.management_dir)
 
     def transform(data, manifest, _public_psbt):
-        return management_initrd(data, manifest, files)
+        return management_initrd(data, manifest, files, dev_shell=dev_shell)
 
     def report_transform(report, source):
-        report['qualification'] = 'CONNECTED DEVELOPMENT ONLY; unflashed Ethernet management image'
-        report['mode'] = 'ethernet-management'
+        report['qualification'] = (
+            'CONNECTED DEVELOPMENT FULL-SSH ONLY; home-LAN iteration image, NOT production'
+            if dev_shell else
+            'CONNECTED DEVELOPMENT ONLY; unflashed Ethernet management image'
+        )
+        report['mode'] = 'ethernet-dev-shell' if dev_shell else 'ethernet-management'
+        report['dev_shell'] = dev_shell
         report['management_payload_manifest_sha256'] = payload_hash
         report['management_inputs'] = report.pop('diagnostic_inputs')
         report['runtime_profile'] = source['runtime_profile']

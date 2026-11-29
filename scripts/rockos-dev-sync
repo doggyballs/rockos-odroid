@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Push live RockOS development updates to the ODROID over home-LAN Ethernet SSH.
+
+Requires a `--dev-shell` development SD image (M1 / D15). Never for production images.
+Temporarily remounts `/` rw, streams root-owned files via tar over SSH, syncs,
+remounts `/` back to ro, and optionally restarts the kiosk or reboots.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+
+BASE = Path(__file__).resolve().parent.parent
+DEFAULT_KEY = Path.home() / '.ssh/rockos-odroid-dev'
+KIOSK_SCRIPTS = ('rockos-kiosk', 'rockos-chromium', 'rockos-camera')
+
+
+def add_bytes(archive, arcname, data, mode):
+    info = tarfile.TarInfo(name=arcname.lstrip('/'))
+    info.size = len(data)
+    info.mode = mode
+    info.uid = 0
+    info.gid = 0
+    info.uname = 'root'
+    info.gname = 'root'
+    info.mtime = 0
+    archive.addfile(info, io.BytesIO(data))
+
+
+def build_payload(args):
+    buf = io.BytesIO()
+    summary = []
+    manifest_patch = None
+
+    with tarfile.open(fileobj=buf, mode='w') as archive:
+        if args.scripts:
+            for name in KIOSK_SCRIPTS:
+                src = BASE / 'scripts' / name
+                data = src.read_bytes()
+                dest = f'usr/libexec/{name}'
+                add_bytes(archive, dest, data, 0o755)
+                summary.append((dest, len(data), hashlib.sha256(data).hexdigest()))
+
+        if args.camera_policy is not None:
+            data = args.camera_policy.read_bytes()
+            json.loads(data)  # validate JSON before pushing
+            dest = 'etc/rockos/camera.json'
+            add_bytes(archive, dest, data, 0o644)
+            summary.append((dest, len(data), hashlib.sha256(data).hexdigest()))
+
+        if args.html is not None:
+            html_bytes = args.html.read_bytes()
+            html_sha = hashlib.sha256(html_bytes).hexdigest()
+            if args.pin is not None:
+                pin = json.loads(args.pin.read_text())
+                if pin.get('html_sha256') != html_sha:
+                    raise RuntimeError(
+                        f'HTML SHA-256 {html_sha} does not match pin {pin.get("html_sha256")}'
+                    )
+            else:
+                if not args.dev_commit:
+                    raise RuntimeError('Pass --pin PATH, or --dev-commit <40-hex> for a local dev HTML test')
+                commit = args.dev_commit.strip().lower()
+                if len(commit) != 40 or any(c not in '0123456789abcdef' for c in commit):
+                    raise RuntimeError('--dev-commit must be a 40-char hex Git commit ID')
+                pin = {
+                    'channel': 'edge',
+                    'release': f'edge-{commit}',
+                    'source_commit': commit,
+                    'html_sha256': html_sha,
+                    'html_bytes': len(html_bytes),
+                    'development_only': True,
+                    'qualification': 'Home-LAN live dev sync; public vectors only',
+                }
+            release = pin['release']
+            pin_bytes = (json.dumps(pin, indent=2) + '\n').encode()
+            add_bytes(archive, 'opt/rockos-dev/release.json', pin_bytes, 0o444)
+            html_dest = f'opt/rockos-dev/releases/{release}/entropylab.html'
+            add_bytes(archive, html_dest, html_bytes, 0o444)
+            summary.append(('opt/rockos-dev/release.json', len(pin_bytes), hashlib.sha256(pin_bytes).hexdigest()))
+            summary.append((html_dest, len(html_bytes), html_sha))
+            manifest_patch = {'application': pin, 'application_measured_sha256': html_sha}
+
+    if not summary:
+        raise RuntimeError('Nothing selected to sync (pass --scripts, --camera-policy, and/or --html)')
+    return buf.getvalue(), summary, manifest_patch
+
+
+def ssh_base(args):
+    return [
+        'ssh',
+        '-i', str(args.key),
+        '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'UserKnownHostsFile=/dev/null',
+        '-o', 'ConnectTimeout=8',
+        f'root@{args.host}',
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', default='192.168.1.252', help='ODROID LAN IP (default: 192.168.1.252)')
+    parser.add_argument('--key', type=Path, default=DEFAULT_KEY, help='SSH private key path')
+    parser.add_argument('--scripts', action='store_true', help='sync rockos-kiosk, rockos-chromium, rockos-camera')
+    parser.add_argument('--camera-policy', type=Path, help='sync camera policy JSON to /etc/rockos/camera.json')
+    parser.add_argument('--html', type=Path, help='sync an EntropyLab HTML file')
+    parser.add_argument('--pin', type=Path, help='release/edge pin JSON matching --html')
+    parser.add_argument('--dev-commit', help='40-hex commit ID to auto-generate a dev-only pin for --html')
+    parser.add_argument('--restart', action='store_true', help='restart kiosk after syncing')
+    parser.add_argument('--reboot', action='store_true', help='reboot ODROID after syncing')
+    parser.add_argument('--dry-run', action='store_true', help='build payload and print summary without SSH')
+    args = parser.parse_args()
+
+    payload, summary, manifest_patch = build_payload(args)
+    for dest, size, digest in summary:
+        print(f'  /{dest}  ({size} bytes, sha256={digest[:16]}...)')
+    if args.dry_run:
+        print(f'DRY RUN: {len(summary)} files ({len(payload)} tar bytes); no SSH writes performed.')
+        return 0
+
+    patch_cmd = ''
+    if manifest_patch is not None:
+        encoded = json.dumps(manifest_patch)
+        patch_cmd = (
+            "python3 -c 'import json; from pathlib import Path; "
+            "p = Path(\"/usr/share/rockos/runtime-manifest.json\"); "
+            "m = json.loads(p.read_text()); "
+            f"u = json.loads({encoded!r}); "
+            "m.update(u); p.write_text(json.dumps(m, indent=2) + \"\\n\")'\n"
+        )
+
+    remote_script = (
+        'set -eu\n'
+        'cleanup() { sync; mount -o remount,ro / || true; }\n'
+        'trap cleanup EXIT\n'
+        'systemctl stop rockos-kiosk-session.service rockos-kiosk-seat.service rockos-kiosk-prepare.service || true\n'
+        'mount -o remount,rw /\n'
+        'tar -xf - -C /\n'
+        + patch_cmd +
+        'sync\n'
+        'mount -o remount,ro /\n'
+        'trap - EXIT\n'
+        'systemctl daemon-reload\n'
+    )
+    if args.reboot:
+        remote_script += 'echo "SYNC_OK_REBOOTING"; sync; reboot\n'
+    elif args.restart:
+        remote_script += (
+            'systemctl reset-failed rockos-kiosk-prepare.service rockos-kiosk-seat.service rockos-kiosk-session.service || true\n'
+            'systemctl start rockos-kiosk-session.service\n'
+            'echo "SYNC_OK_RESTARTED"\n'
+        )
+    else:
+        remote_script += 'echo "SYNC_OK"\n'
+
+    proc = subprocess.run(
+        ssh_base(args) + [remote_script],
+        input=payload,
+        capture_output=True,
+        timeout=120,
+    )
+    if proc.stdout:
+        sys.stdout.write(proc.stdout.decode('utf-8', errors='replace'))
+    if proc.stderr:
+        sys.stderr.write(proc.stderr.decode('utf-8', errors='replace'))
+    return proc.returncode
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f'rockos-dev-sync: {exc}', file=sys.stderr)
+        sys.exit(1)
