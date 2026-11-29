@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Public-data ARM64 camera trial using packaged Cage/Chromium and real V4L2 loopback.
+
+No app injection, browser debug port, fake camera flags or permission auto-grant.
+Requires pinned public P5 QR and ARM64 loopback module inputs, and real UI actions. --interactive
+accepts one JSON action per stdin line and prints each screenshot's path. Actions:
+  {"op":"wait","seconds":10}
+  {"op":"click","x":512,"y":300}
+  {"op":"key","keys":["tab"]} (QEMU qcodes; chords e.g. ["ctrl","f"])
+  {"op":"shot","label":"prompt","role":"permission",
+   "contains":["Use your camera","Allow"]}
+  {"op":"shot","label":"preview","role":"preview"}
+  {"op":"feed","qr":true} (replace moving public preview square with QR pixels)
+  {"op":"shot","label":"review","role":"decoded","contains":["Inputs","Outputs"]}
+  {"op":"finish"}
+  {"op":"diagnostic"} (bounded public-trial browser journal/process state)
+A JSON array of the same actions may instead be supplied with --actions. Screenshots
+and OCR assertions are surface evidence, not DOM assertions. A decoded role needs
+specific visible transaction-review assertions selected for the public fixture;
+merely opening the scanner is not decoding. CAPTURE_ONLY exits 2, not a QR pass.
+The fixture shows a moving public square until a feed action; this preserves time
+to observe permission and live preview before automatic decoding closes the panel.
+"""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import selectors
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import uuid
+
+from PIL import Image
+
+BASE = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+VM = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/qualify-sd-vm')))
+DISPLAY = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/qualify-management-vm')))
+require = VM.require
+HTML_SHA256 = 'f186a4de354d8ee1c67e21b587890267bee2657fe4e4bddebb3f5f3240767499'
+TIMEOUT = 1800
+
+PREPARE = r'''import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+loader = importlib.machinery.SourceFileLoader('packaged_kiosk', '/usr/libexec/rockos-kiosk')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+kiosk = importlib.util.module_from_spec(spec)
+loader.exec_module(kiosk)
+original_camera_helper = kiosk.camera_helper
+def camera_helper():
+    camera = original_camera_helper()
+    try:
+        camera.select()
+    except (RuntimeError, FileNotFoundError):
+        print('CAMERA VM ' + json.dumps({'event': 'native-selector-refused-loopback'}), flush=True)
+    else:
+        raise RuntimeError('Native USB selector accepted the non-USB fixture')
+    camera.select = lambda: camera.select_real_node('/dev/video0', expected_driver='v4l2 loopback', usb=False)
+    return camera
+kiosk.camera_helper = camera_helper
+kiosk.display = lambda: '/dev/dri/card0'
+deadline = time.monotonic() + 60
+while not Path('/run/rockos-qualification/camera-ready').is_file():
+    if time.monotonic() >= deadline:
+        raise RuntimeError('Camera loopback preflight unavailable')
+    time.sleep(0.2)
+sys.argv = ['/usr/libexec/rockos-kiosk', 'prepare']
+try:
+    kiosk.main()
+except Exception as error:
+    print('CAMERA VM ' + json.dumps({'event': 'prepare-failed', 'stage': kiosk.STAGE,
+          'error_type': type(error).__name__, 'errno': getattr(error, 'errno', None),
+          'detail': str(error)[:240]}), flush=True)
+    raise
+'''
+
+GUEST = r'''import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import termios
+import time
+
+ROOT = Path('/run/rockos-qualification')
+SESSION = 'rockos-kiosk-session.service'
+UNITS = (SESSION, 'rockos-kiosk-seat.service', 'rockos-kiosk-prepare.service')
+STATE = tuple(Path(p) for p in ('/run/rockos-chromium', '/run/rockos-chromium-payload',
+                               '/run/rockos-chromium-seat', '/run/rockos-kiosk-owned',
+                               '/run/rockos-camera-owned.json',
+                               '/run/systemd/system/rockos-kiosk-session.service.d/60-rockos-camera.conf'))
+EXPECTED = 'f186a4de354d8ee1c67e21b587890267bee2657fe4e4bddebb3f5f3240767499'
+TRACE = Path('/sys/kernel/tracing/instances/rockos-camera-vm')
+trace_fd = None
+trace_pending = b''
+capture_dequeues = 0
+capture_sequence = None
+sandbox_signals = []
+
+def emit(event, **values):
+    print('CAMERA VM ' + json.dumps({'event': event, **values}, separators=(',', ':')), flush=True)
+
+def require(ok):
+    if not ok:
+        raise RuntimeError('camera boundary failed')
+
+def command(argv):
+    return subprocess.check_output(argv, stderr=subprocess.DEVNULL, text=True, timeout=45)
+
+def start_trace():
+    global trace_fd
+    mount = TRACE.parents[1]
+    if not (mount / 'events').is_dir():
+        command(['mount', '-t', 'tracefs', '-o', 'nosuid,nodev,noexec', 'tracefs', str(mount)])
+    TRACE.mkdir()
+    (TRACE / 'buffer_size_kb').write_text('256\n')
+    event = TRACE / 'events/v4l2/v4l2_dqbuf'
+    # Count only completed nonempty, non-error capture buffers for video0.
+    minor = os.minor(Path('/dev/video0').stat().st_rdev)
+    (event / 'filter').write_text('minor == ' + str(minor) +
+                                 ' && type == 1 && bytesused > 0\n')
+    (event / 'enable').write_text('1\n')
+    signals = TRACE / 'events/signal/signal_generate'
+    (signals / 'filter').write_text('sig == 4 || sig == 5 || sig == 6 || sig == 7 || sig == 11 || sig == 31\n')
+    (signals / 'enable').write_text('1\n')
+    trace_fd = os.open(TRACE / 'trace_pipe', os.O_RDONLY | os.O_NONBLOCK)
+
+def capture_progress(threads):
+    global trace_pending, capture_dequeues, capture_sequence
+    for _ in range(8):
+        try:
+            data = os.read(trace_fd, 65536)
+        except BlockingIOError:
+            break
+        if not data:
+            break
+        trace_pending += data
+        while b'\n' in trace_pending:
+            row, trace_pending = trace_pending.split(b'\n', 1)
+            match = re.search(rb'-(\d+)\s+\[\d+\].*v4l2_dqbuf:.*sequence = (\d+)', row)
+            if match and int(match[1]) in threads and b'ERROR' not in row:
+                capture_dequeues += 1
+                capture_sequence = int(match[2])
+            if b'signal_generate:' in row and len(sandbox_signals) < 8:
+                sandbox_signals.append(row[:256].decode('ascii', errors='replace'))
+        require(len(trace_pending) <= 4096)
+
+def sample():
+    require(command(['systemctl', 'show', *UNITS, '--property=ActiveState', '--value']).split()
+            == ['active'] * 3)
+    require(hashlib.sha256((STATE[1] / 'entropylab.html').read_bytes()).hexdigest() == EXPECTED)
+    require('ro' in command(['findmnt', '-n', '-o', 'OPTIONS', '/']).strip().split(','))
+    root = Path('/sys/fs/cgroup/system.slice') / SESSION
+    pids = set()
+    for path in root.rglob('cgroup.procs'):
+        pids.update(int(p) for p in path.read_text().split())
+    require(len(pids) <= 512)
+    browsers, holders = 0, 0
+    threads = set()
+    expected = Path('/dev/video0').stat()
+    for pid in pids:
+        proc = Path('/proc') / str(pid)
+        try:
+            if os.readlink(proc / 'exe') != '/usr/lib/chromium/chromium':
+                continue
+            threads.update(int(task.name) for task in (proc / 'task').iterdir())
+            inner = proc / 'root'
+            status = (proc / 'status').read_text().splitlines()
+            uids = next(line.split()[1:] for line in status if line.startswith('Uid:'))
+            require(all(int(uid) != 0 for uid in uids))
+            arguments = (proc / 'cmdline').read_bytes()
+            # Chromium may rewrite argv as one space-separated process title.
+            require(arguments and not re.search(
+                rb'(?:^|[\0\s])--(?:no-sandbox|disable-setuid-sandbox|use-fake-|auto-accept-camera|remote-debugging)',
+                arguments))
+            for fd in (proc / 'fd').iterdir():
+                try:
+                    opened = fd.stat()
+                    if stat.S_ISCHR(opened.st_mode) and opened.st_rdev == expected.st_rdev:
+                        holders += 1
+                except FileNotFoundError:
+                    pass
+            if not (inner / 'home/kiosk/confinement.json').is_file():
+                continue
+            # Pin the directory: glob through /proc/PID/root silently returns
+            # no entries if the process exits between the marker and scan.
+            dev_fd = os.open(inner / 'dev', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                names = os.listdir(dev_fd)
+                require(sorted(name for name in names if name.startswith('video')) == ['video0'])
+                info = os.stat('video0', dir_fd=dev_fd)
+                require(stat.S_ISCHR(info.st_mode) and info.st_rdev == expected.st_rdev)
+                require('snd' not in names)
+            finally:
+                os.close(dev_fd)
+            browsers += 1
+            links = (proc / 'net/dev').read_text().splitlines()[2:]
+            require({row.split(':')[0].strip() for row in links} <= {'lo'})
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    require(browsers > 0)
+    try:
+        frames = json.loads((ROOT / 'camera-progress.json').read_text())['output_frames']
+    except (FileNotFoundError, json.JSONDecodeError):
+        frames = None
+    require(command(['systemctl', 'is-active', 'rockos-camera-loopback.service']).strip() == 'active')
+    capture_progress(threads)
+    emit('sample', browsers=browsers, browser_video_fds=holders, output_frames=frames,
+         capture_dequeues=capture_dequeues, capture_sequence=capture_sequence,
+         html_sha256=EXPECTED, boundary=True)
+
+def diagnostics():
+    group = Path('/sys/fs/cgroup/system.slice') / SESSION
+    emit('browser-memory', events=(group / 'memory.events').read_text()[:512],
+         current=(group / 'memory.current').read_text().strip(),
+         maximum=(group / 'memory.max').read_text().strip())
+    # SIGSYS can be Chromium's normal broker trap, not a fatal crash.
+    emit('browser-sandbox-signals', records=sandbox_signals)
+    filesystems_reported = False
+    for value in sorted({pid for path in group.rglob('cgroup.procs')
+                         for pid in path.read_text().split()})[:32]:
+        proc = Path('/proc') / value
+        try:
+            if os.readlink(proc / 'exe') != '/usr/lib/chromium/chromium':
+                continue
+            arguments = (proc / 'cmdline').read_bytes()
+            kinds = [arg.decode('ascii', errors='replace')[:128] for arg in re.findall(
+                rb'(?:^|[\0\s])(--(?:type|utility-sub-type)=[^\0\s]+)', arguments)]
+            fields = [row for row in (proc / 'status').read_text().splitlines()
+                      if row.startswith(('State:', 'VmRSS:', 'Threads:'))]
+            emit('browser-process', pid=int(value), kinds=kinds, status=fields,
+                 command_line=arguments.replace(b'\0', b' ')[:1024].decode('ascii', errors='replace'))
+            if not filesystems_reported and (proc / 'root/home/kiosk/confinement.json').is_file():
+                for name in ('tmp', 'home', 'dev/shm'):
+                    space = os.statvfs(proc / 'root' / name)
+                    emit('browser-filesystem', path='/' + name,
+                         available=space.f_bavail * space.f_frsize,
+                         total=space.f_blocks * space.f_frsize)
+                filesystems_reported = True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    journal = command(['journalctl', '-u', SESSION, '-n', '32', '--no-pager', '-o', 'cat'])
+    for row in journal.splitlines()[-32:]:
+        emit('browser-diagnostic', detail=row[:512])
+    crash = subprocess.run(['journalctl', '-u', SESSION, '-n', '16', '--no-pager', '-o', 'cat',
+                            '--grep=CRASHING|seccomp-bpf|syscall nr'],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=45)
+    require(crash.returncode in (0, 1))
+    for row in crash.stdout.splitlines()[-16:]:
+        emit('browser-crash-diagnostic', detail=row[:512])
+    kernel = subprocess.run(['journalctl', '-k', '-n', '16', '--no-pager', '-o', 'cat',
+                             '--grep=chromium|trap|audit|seccomp|oom'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, timeout=45)
+    require(kernel.returncode in (0, 1))
+    for row in kernel.stdout.splitlines()[-16:]:
+        emit('browser-kernel-diagnostic', detail=row[:512])
+    emit('diagnostic-end')
+
+def wait_browser():
+    deadline = time.monotonic() + 90
+    root = Path('/sys/fs/cgroup/system.slice') / SESSION
+    while time.monotonic() < deadline:
+        for group in root.rglob('cgroup.procs'):
+            for value in group.read_text().split():
+                proc = Path('/proc') / value
+                try:
+                    if (os.readlink(proc / 'exe') == '/usr/lib/chromium/chromium'
+                            and (proc / 'root/home/kiosk/confinement.json').is_file()):
+                        return
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+        time.sleep(0.25)
+    emit('startup-state', units=command(['systemctl', 'show', *UNITS,
+         '--property=Id,ActiveState,SubState,Result,ExecMainStatus,DeviceAllow'])[:4096])
+    diagnostics = command(['journalctl', '-u', SESSION, '-n', '24', '--no-pager',
+                           '-o', 'cat', '--grep=rockos-chromium:|\\[backend/|\\[render/|\\[libseat/|cage:'])
+    for row in diagnostics.splitlines()[:24]:
+        emit('startup-diagnostic', detail=row[:512])
+    raise RuntimeError('browser unavailable')
+
+try:
+    start_trace()
+    wait_browser()
+    channel = os.open('/dev/ttyAMA0', os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    settings = termios.tcgetattr(channel)
+    settings[3] &= ~(termios.ECHO | termios.ICANON)
+    settings[6][termios.VMIN] = 0
+    settings[6][termios.VTIME] = 0
+    termios.tcsetattr(channel, termios.TCSANOW, settings)
+    pending = b''
+    stopping = False
+    for tick in range(1800):
+        try:
+            pending += os.read(channel, 128)
+        except BlockingIOError:
+            pass
+        require(len(pending) <= 128)
+        while b'\n' in pending:
+            request, pending = pending.split(b'\n', 1)
+            require(request in (b'CAMERA-STOP', b'CAMERA-QR-ON', b'CAMERA-QR-OFF',
+                                b'CAMERA-DIAGNOSTIC'))
+            if request == b'CAMERA-STOP':
+                stopping = True
+            elif request == b'CAMERA-DIAGNOSTIC':
+                diagnostics()
+            elif request == b'CAMERA-QR-ON':
+                (ROOT / 'qr-visible').write_text('public-qr\n')
+                emit('feed', qr=True)
+            else:
+                (ROOT / 'qr-visible').unlink(missing_ok=True)
+                emit('feed', qr=False)
+        if stopping:
+            break
+        if tick % 2 == 0:
+            sample()
+        time.sleep(1)
+    else:
+        raise RuntimeError('camera deadline')
+    observed = subprocess.run(
+        ['/usr/bin/python3', str(ROOT / 'observe.py'), '--environment', 'vm', '--duration', '30'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+    require(len(observed.stdout) <= 65536)
+    for line in observed.stdout.splitlines():
+        match = re.fullmatch(r'QUALIFICATION CHECK ([a-zA-Z0-9_-]+) (PASS|FAIL)', line)
+        if match:
+            emit('shared-observer-check', name=match[1], passed=match[2] == 'PASS')
+    qualified = observed.returncode == 0 and 'QUALIFICATION PASS' in observed.stdout.splitlines()
+    emit('shared-observer-end', passed=qualified)
+    require(qualified)
+    require(not any(path.exists() for path in STATE))
+    require(command(['systemctl', 'show', *UNITS, '--property=ActiveState', '--value']).split()
+            == ['inactive'] * 3)
+    emit('cleanup', passed=True)
+except Exception as error:
+    trace, locations = error.__traceback__, []
+    while trace is not None and len(locations) < 8:
+        locations.append(trace.tb_lineno)
+        trace = trace.tb_next
+    emit('observer-failed', error_type=type(error).__name__,
+         errno=getattr(error, 'errno', None), lines=locations)
+finally:
+    if trace_fd is not None:
+        (TRACE / 'events/v4l2/v4l2_dqbuf/enable').write_text('0\n')
+        (TRACE / 'events/signal/signal_generate/enable').write_text('0\n')
+        os.close(trace_fd)
+    subprocess.run(['systemctl', 'stop', 'rockos-kiosk-prepare.service', 'rockos-camera-loopback.service'],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    emit('end')
+    subprocess.run(['systemctl', 'poweroff', '--no-block'], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10)
+'''
+
+
+class Serial:
+    """Bounded serial records only; discard boot/browser diagnostics."""
+    def __init__(self, stream):
+        self.records = []
+        self.failed = False
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.read, args=(stream,), daemon=True)
+        self.thread.start()
+
+    def read(self, stream):
+        while True:
+            line = stream.readline(4097)
+            if not line:
+                return
+            if not line.startswith(b'CAMERA VM ') and len(line) <= 4096 and b'rockos-chromium:' in line:
+                detail = line.split(b'rockos-chromium:', 1)[1][:240].decode('utf-8', errors='replace')
+                line = b'CAMERA VM ' + json.dumps({'event': 'launcher-failed', 'detail': detail}).encode()
+            elif not line.startswith(b'CAMERA VM ') and len(line) <= 4096 and any(marker in line for marker in
+                    (b'[backend/', b'[render/', b'[libseat/', b'cage:')):
+                line = b'CAMERA VM ' + json.dumps({'event': 'compositor-diagnostic',
+                        'detail': line[:512].decode('utf-8', errors='replace')}).encode()
+            if len(line) > 4096 or not line.startswith(b'CAMERA VM '):
+                continue
+            try:
+                record = json.loads(line[10:])
+                require(isinstance(record, dict) and isinstance(record.get('event'), str), 'Invalid record')
+            except (ValueError, RuntimeError):
+                continue
+            with self.lock:
+                if len(self.records) >= 4096:
+                    self.failed = True
+                    return
+                self.records.append(record)
+                if record['event'].endswith('-failed'):
+                    self.failed = True
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.records)
+
+    def wait(self, predicate, process, timeout=360):
+        deadline = time.monotonic() + timeout
+        while not predicate(self.snapshot()):
+            require(not self.failed and process.poll() is None and time.monotonic() < deadline,
+                    'Camera VM did not reach expected state')
+            time.sleep(0.2)
+
+
+def seed_files(qr, loopback_module):
+    mode = stat.S_IFREG | 0o644
+    fixture = VM.regular(BASE / 'scripts/rockos-camera-vm-fixture')
+    files = {
+        'rockos-qualification/camera-prepare.py': PREPARE.encode(),
+        'rockos-qualification/camera-fixture.py': fixture.read_bytes(),
+        'rockos-qualification/v4l2loopback.ko': loopback_module,
+        'rockos-qualification/public-qr.pgm': qr,
+        'systemd/system/rockos-kiosk-prepare.service.d/zz-camera.conf': b'''[Unit]
+Requires=rockos-camera-loopback.service
+After=rockos-camera-loopback.service
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /run/rockos-qualification/camera-prepare.py
+''',
+        'systemd/system/rockos-camera-loopback.service': b'''[Unit]
+Description=RAM-only public QR V4L2 loopback fixture, not shipped in the image
+[Service]
+Type=exec
+ExecStartPre=/usr/sbin/insmod /run/rockos-qualification/v4l2loopback.ko devices=1 video_nr=0 exclusive_caps=1 max_width=640 max_height=480
+ExecStart=/usr/bin/python3 /run/rockos-qualification/camera-fixture.py
+StandardOutput=tty
+StandardError=null
+TTYPath=/dev/ttyAMA0
+RuntimeMaxSec=1800
+LimitCORE=0
+''',
+        'systemd/system/rockos-kiosk-session.service.d/zz-camera.conf': b'''[Service]
+Environment=WLR_BACKENDS=drm,libinput
+StandardError=journal
+''',
+        'systemd/system/rockos-vm-qualification.service.d/camera.conf': b'''[Service]
+Type=exec
+TimeoutStartSec=30
+RuntimeMaxSec=1800
+''',
+    }
+    return {'seed/run/' + name: (body, mode) for name, body in files.items()}
+
+
+def act(action, qmp, serial, process, output, report):
+    require(isinstance(action, dict), 'Action must be an object')
+    op = action.get('op')
+    if op == 'feed':
+        require(type(action.get('qr')) is bool, 'Feed requires an explicit QR boolean')
+        process.stdin.write(b'CAMERA-QR-ON\n' if action['qr'] else b'CAMERA-QR-OFF\n')
+        process.stdin.flush()
+    elif op == 'diagnostic':
+        start = len(serial.snapshot())
+        process.stdin.write(b'CAMERA-DIAGNOSTIC\n')
+        process.stdin.flush()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            rows = serial.snapshot()[start:]
+            if any(row['event'] == 'diagnostic-end' for row in rows):
+                for row in rows:
+                    if row['event'].startswith(('browser-', 'diagnostic-')):
+                        print(json.dumps(row), flush=True)
+                break
+            require(process.poll() is None and not serial.failed, 'Guest failed during diagnostics')
+            time.sleep(0.2)
+        else:
+            raise RuntimeError('Guest diagnostic deadline')
+    elif op == 'wait':
+        seconds = action.get('seconds')
+        require(type(seconds) in (int, float) and 0 <= seconds <= 120, 'Wait outside bound')
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            require(process.poll() is None and not serial.failed, 'Guest stopped while waiting')
+            time.sleep(min(0.2, max(0, end - time.monotonic())))
+    elif op == 'click':
+        x, y = action.get('x'), action.get('y')
+        require(type(x) is int and type(y) is int and 0 <= x < 1024 and 0 <= y < 600,
+                'Click outside framebuffer')
+        qmp.execute('input-send-event', {'events': [
+            {'type': 'abs', 'data': {'axis': 'x', 'value': round(x * 32767 / 1023)}},
+            {'type': 'abs', 'data': {'axis': 'y', 'value': round(y * 32767 / 599)}}]})
+        time.sleep(0.15)
+        qmp.execute('input-send-event', {'events': [
+            {'type': 'btn', 'data': {'down': True, 'button': 'left'}}]})
+        time.sleep(0.15)
+        qmp.execute('input-send-event', {'events': [
+            {'type': 'btn', 'data': {'down': False, 'button': 'left'}}]})
+    elif op == 'key':
+        keys = action.get('keys')
+        require(isinstance(keys, list) and 1 <= len(keys) <= 4
+                and all(isinstance(key, str) and re.fullmatch('[a-z0-9_-]{1,24}', key) for key in keys),
+                'Invalid key chord')
+        qmp.execute('send-key', {'keys': [{'type': 'qcode', 'data': key} for key in keys], 'hold-time': 100})
+        time.sleep(0.15)
+    elif op == 'shot':
+        label, role = action.get('label'), action.get('role', 'evidence')
+        require(isinstance(label, str) and re.fullmatch('[a-z0-9-]{1,48}', label)
+                and role in ('evidence', 'permission', 'preview', 'decoded'), 'Invalid screenshot role')
+        expected = action.get('contains', [])
+        require(isinstance(expected, list) and len(expected) <= 16
+                and all(isinstance(text, str) and 1 <= len(text) <= 160 for text in expected),
+                'Invalid surface assertions')
+        if role in ('permission', 'decoded'):
+            require(len(expected) >= 2, 'Permission/decoded evidence requires two visible text assertions')
+        frame = output / (label + '.ppm')
+        # Diagnostic evidence may show startup blankness; acceptance roles
+        # retain the nonblank surface requirement and their stronger gates.
+        qmp.screendump(frame, require_content=role != 'evidence')
+        preview = frame.with_suffix('.png')
+        with Image.open(frame) as image, preview.open('xb') as stream:
+            image.save(stream, format='PNG')
+        ocr = subprocess.run(['tesseract', str(frame), 'stdout', '--psm', '11'],
+                             check=True, capture_output=True, text=True, timeout=45).stdout
+        normalized = ' '.join(ocr.casefold().split())
+        matches = {text: ' '.join(text.casefold().split()) in normalized for text in expected}
+        samples = [r for r in serial.snapshot() if r['event'] == 'sample']
+        latest = samples[-1] if samples else {}
+        evidence = {'label': label, 'role': role, 'framebuffer': frame.name,
+                    'sha256': VM.digest(frame), 'surface_assertions': matches,
+                    'preview': preview.name, 'preview_sha256': VM.digest(preview),
+                    'guest_sample': latest}
+        report['screenshots'].append(evidence)
+        print('CAMERA VM SCREENSHOT ' + str(frame), flush=True)
+        require(all(matches.values()), 'Visible surface assertion failed')
+        if role == 'permission':
+            require('camera' in normalized and 'allow' in normalized,
+                    'No visible camera permission request')
+            report['checks']['permission-prompt-surface'] = True
+        if role == 'preview':
+            require('stop camera' in normalized and 'close' in normalized
+                    and 'use available cameras' not in normalized,
+                    'Preview requires visible application capture controls, not the permission bubble')
+            require(latest.get('browser_video_fds', 0) > 0 and latest.get('capture_dequeues', 0) >= 2,
+                    'Preview requires live Chromium descriptor and actual kernel capture dequeues')
+            report['checks']['preview-surface-with-camera-open'] = True
+        if role == 'decoded':
+            require(report['checks'].get('permission-prompt-surface'), 'Permission evidence must precede decode')
+            require(any(r.get('browser_video_fds', 0) > 0 for r in samples), 'No Chromium capture observed')
+            require(any(a.get('op') == 'feed' and a.get('qr') is True for a in report['actions']),
+                    'Decoded evidence requires feeding the public QR')
+            report['checks']['decoded-public-transaction-surface'] = True
+    else:
+        require(op == 'finish', 'Unknown action')
+        return False
+    report['actions'].append(action)
+    return True
+
+
+def exercise(args, qmp, serial, process, output, report):
+    serial.wait(lambda records: any(r['event'] == 'sample' for r in records), process)
+    print('CAMERA VM READY: send JSON UI actions; no app or permission injection', flush=True)
+    deadline = time.monotonic() + TIMEOUT - 240
+    if args.actions:
+        actions = json.loads(VM.regular(args.actions).read_text())
+        require(isinstance(actions, list) and len(actions) <= 512, 'Bounded action array required')
+        for action in actions:
+            require(time.monotonic() < deadline, 'UI deadline exceeded')
+            if not act(action, qmp, serial, process, output, report):
+                break
+    else:
+        with selectors.DefaultSelector() as selector:
+            selector.register(sys.stdin, selectors.EVENT_READ)
+            pending = b''
+            finished = False
+            while not finished:
+                require(process.poll() is None and not serial.failed and time.monotonic() < deadline,
+                        'Interactive session stopped or expired')
+                if not selector.select(timeout=0.5):
+                    continue
+                chunk = os.read(sys.stdin.fileno(), 4096)
+                require(bool(chunk), 'Interactive input closed before finish')
+                pending += chunk
+                require(len(pending) <= 16384, 'Interactive action exceeds bound')
+                while b'\n' in pending and not finished:
+                    line, pending = pending.split(b'\n', 1)
+                    if line.strip():
+                        finished = not act(json.loads(line), qmp, serial, process, output, report)
+    process.stdin.write(b'CAMERA-STOP\n')
+    process.stdin.flush()
+    serial.wait(lambda rows: any(row['event'] == 'end' for row in rows), process, timeout=180)
+    process.wait(timeout=45)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--image', type=Path, required=True)
+    parser.add_argument('--sha256', required=True)
+    parser.add_argument('--qr-pgm', type=Path, required=True)
+    parser.add_argument('--qr-sha256', required=True)
+    parser.add_argument('--loopback-module', type=Path, required=True)
+    parser.add_argument('--loopback-sha256', required=True)
+    parser.add_argument('--output-dir', type=Path, required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument('--actions', type=Path)
+    modes.add_argument('--interactive', action='store_true')
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(os.geteuid() != 0, 'Run unprivileged, without sudo')
+    require(all(re.fullmatch('[0-9a-f]{64}', value)
+                for value in (args.sha256, args.qr_sha256, args.loopback_sha256)),
+            'Lowercase input SHA-256 pins required')
+    image, output = VM.safe_path(args.image), VM.safe_path(args.output_dir)
+    require(any(output.is_relative_to(BASE / root) for root in ('artifacts', 'build'))
+            and output.parent.is_dir() and not os.path.lexists(output), 'New ignored output directory required')
+    qr_path = VM.regular(VM.safe_path(args.qr_pgm))
+    require(qr_path.stat().st_size <= 1024 * 1024 + 64 and VM.digest(qr_path) == args.qr_sha256,
+            'Public QR fixture identity mismatch')
+    loopback_path = VM.regular(VM.safe_path(args.loopback_module))
+    require(loopback_path.stat().st_size <= 8 * 1024 * 1024, 'Loopback module exceeds bound')
+    loopback_module = loopback_path.read_bytes()
+    require(hashlib.sha256(loopback_module).hexdigest() == args.loopback_sha256,
+            'Loopback module identity mismatch')
+    fixture = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/rockos-camera-vm-fixture')))
+    fixture.read_pgm(qr_path)
+    tools = BASE / 'artifacts/standalone-smoke-tools'
+    qemu = VM.regular(tools / 'usr/bin/qemu-system-aarch64')
+    libraries = tools / 'usr/lib/x86_64-linux-gnu'
+    kernels = list((BASE / 'artifacts/standalone-smoke-kernel/boot').glob('vmlinuz-*'))
+    require(len(kernels) == 1, 'One retained ARM64 kernel required')
+    source_kernel = VM.regular(kernels[0])
+    version = source_kernel.name.removeprefix('vmlinuz-')
+    module_root = BASE / 'artifacts/standalone-smoke-kernel/usr/lib/modules' / version
+    if not module_root.is_dir():
+        module_root = BASE / 'artifacts/standalone-smoke-kernel/lib/modules' / version
+    modules = VM.module_inputs(module_root, extra_stems=('virtio-gpu', 'evdev', 'virtio_input', 'videodev'))
+    busybox = VM.regular(BASE / 'artifacts/sd-vendor-inputs/busybox-arm64')
+    observer = VM.regular(BASE / 'scripts/rockos-qualify')
+    builder = types.SimpleNamespace(**runpy.run_path(str(BASE / 'scripts/build-sd-image')))
+    fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and VM.descriptor_digest(fd) == args.sha256,
+                'Pinned image required')
+        mbr = os.pread(fd, 512, 0)
+        require(mbr[510:512] == b'\x55\xaa' and struct.unpack_from('<I', mbr, 470)[0] * 512 == VM.ROOT_OFFSET,
+                'Expected SD root partition required')
+        root_bytes = struct.unpack_from('<I', mbr, 474)[0] * 512
+        require(root_bytes > 0 and info.st_size == VM.ROOT_OFFSET + root_bytes,
+                'Complete image geometry required')
+        superblock = os.pread(fd, 1024, VM.ROOT_OFFSET + 1024)
+        require(superblock[56:58] == b'\x53\xef', 'ext4 root required')
+        root_uuid = str(uuid.UUID(bytes=superblock[104:120]))
+        output.mkdir(mode=0o700)
+        report = {'schema_version': 1, 'verdict': 'FAIL', 'checks': {}, 'actions': [], 'screenshots': [],
+                  'environment': 'qemu-arm64-packaged-camera-public-test-only-not-native',
+                  'image_sha256': args.sha256, 'image_bytes': info.st_size,
+                  'html_sha256': HTML_SHA256, 'qr_pgm_sha256': args.qr_sha256,
+                  'inputs': {'runner_sha256': VM.digest(Path(__file__)),
+                             'fixture_sha256': VM.digest(BASE / 'scripts/rockos-camera-vm-fixture'),
+                             'base_vm_sha256': VM.digest(BASE / 'scripts/qualify-sd-vm'),
+                             'display_vm_sha256': VM.digest(BASE / 'scripts/qualify-management-vm'),
+                             'kernel_sha256': VM.digest(source_kernel), 'qemu_sha256': VM.digest(qemu),
+                             'busybox_sha256': VM.digest(busybox),
+                             'loopback_module_sha256': args.loopback_sha256,
+                             'modules': {str(path.relative_to(BASE)): VM.digest(path) for path, _ in modules}},
+                  'overrides': [
+                      'VM.archive retains immutable root UUID/ro,noload/profile and RAM-seed policy; ARM64 virt replaces native firmware/kernel/DTB',
+                      'RAM prepare wrapper changes display selection to /dev/dri/card0 and camera.select to real v4l2loopback select_real_node; packaged preparation otherwise runs unchanged',
+                      'RAM session drop-in uses real Cage DRM/libinput and packaged launcher _browser, bypassing native HDMI connector selection only',
+                      'RAM-only root producer retains the loopback output descriptor after exact capture readback; only the selected capture node reaches browser',
+                      'Public PGM is transformed to YUYV in fixture RAM only; application HTML bytes stay unchanged',
+                      'QMP sends ordinary virtio input and captures actual 1024x600 framebuffer; no CDP, DOM injection, fake camera or permission grant flags',
+                      'Trusted serial observes actual Chromium descriptors/confinement; the shared 30-second VM observer then exercises normal cleanup',
+                      'VM-only root tracefs instance counts successful V4L2 capture DQBUF events attributed to actual Chromium threads; no trace data or privileges enter browser',
+                      'VM-only launcher stderr goes to the volatile journal; bounded public-trial startup and requested diagnostic records are retained'],
+                  'claims_excluded': ['physical USB/UVC identity selection', 'native ODROID boot/display/touch',
+                                      'physical camera focus, exposure, lighting, scene or optical QR scanning',
+                                      'microphone capture', 'multipart/animated QR unless separately exercised',
+                                      'production approval, signed-release approval or hardware certification',
+                                      'native performance or five-minute workload', 'secure RAM erasure'],
+                  'limits': {'guest_memory_mib': 2048, 'vcpus': 2, 'deadline_seconds': TIMEOUT}}
+        process = serial = None
+        try:
+            with tempfile.TemporaryDirectory(prefix='rockos-camera-vm-', dir='/dev/shm') as temporary:
+                work = Path(temporary)
+                body = VM.archive(builder, modules, busybox, observer, root_uuid, 'camera',
+                                  guest=GUEST, extra_seed=seed_files(qr_path.read_bytes(), loopback_module))
+                initrd = work / 'vm.cpio.gz'
+                VM.write_new(initrd, body)
+                report['initramfs_sha256'] = hashlib.sha256(body).hexdigest()
+                data = source_kernel.read_bytes()
+                if data.startswith(b'\x1f\x8b'):
+                    data = gzip.decompress(data)
+                require(data[56:60] == b'ARM\x64', 'ARM64 kernel required')
+                kernel = work / 'Image'
+                VM.write_new(kernel, data)
+                command = [str(qemu), '-machine', 'virt', '-accel', 'tcg', '-cpu', 'max',
+                           '-m', '2048', '-smp', '2', '-nodefaults', '-display', 'none',
+                           '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-net', 'none',
+                           '-qmp', 'unix:' + str(work / 'qmp.sock') + ',server=on,wait=off',
+                           '-global', 'virtio-mmio.force-legacy=false',
+                           '-device', 'virtio-gpu-device,xres=1024,yres=600',
+                           '-device', 'virtio-keyboard-device', '-device', 'virtio-tablet-device',
+                           '-device', 'virtio-net-device', '-kernel', str(kernel), '-initrd', str(initrd),
+                           '-append', 'console=tty1 console=ttyAMA0 ro net.ifnames=0 systemd.unified_cgroup_hierarchy=1 cgroup_no_v1=all fsck.mode=skip panic=1 systemd.show_status=no consoleblank=0',
+                           '-drive', 'if=none,id=sd,format=raw,snapshot=on,file=/proc/self/fd/' + str(fd),
+                           '-device', 'virtio-blk-device,drive=sd']
+                environment = os.environ.copy()
+                environment.update(LD_LIBRARY_PATH=str(libraries), QEMU_MODULE_DIR=str(libraries / 'qemu'), TMPDIR=str(work))
+                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, env=environment, pass_fds=(fd,), start_new_session=True)
+                serial = Serial(process.stdout)
+                try:
+                    with DISPLAY.QMP(work / 'qmp.sock', process) as qmp:
+                        exercise(args, qmp, serial, process, output, report)
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                    serial.thread.join(timeout=5)
+                    process.stdout.close()
+                    process.stdin.close()
+            rows = serial.snapshot()
+            samples = [row for row in rows if row['event'] == 'sample']
+            capturing = [row for row in samples if row.get('browser_video_fds', 0) > 0]
+            counts = [row['output_frames'] for row in capturing if type(row.get('output_frames')) is int]
+            report['checks'].update({
+                'native-selector-refuses-non-usb-fixture': any(
+                    row['event'] == 'native-selector-refused-loopback' for row in rows),
+                'real-v4l2-loopback-preflight': any(row['event'] == 'loopback-preflight' for row in rows),
+                'chromium-camera-open-during-output-progress': len(counts) >= 2 and max(counts) > min(counts),
+                'chromium-real-capture-dequeues': any(row.get('capture_dequeues', 0) >= 2 for row in samples),
+                'observed-boundaries-intact': bool(samples) and all(row.get('boundary') for row in samples),
+                'packaged-cleanup': any(row['event'] == 'cleanup' and row.get('passed') for row in rows),
+                'shared-observer': any(row['event'] == 'shared-observer-end' and row.get('passed') for row in rows),
+                'guest-completed': process.returncode == 0 and not serial.failed,
+            })
+        except (Exception, KeyboardInterrupt) as error:
+            report['failure_type'] = type(error).__name__
+            report['failure_detail'] = str(error)[:240]
+            report['failure'] = 'Camera VM acceptance interrupted or failed; no raw guest diagnostics retained'
+        finally:
+            if serial is not None:
+                report['serial_records'] = serial.snapshot()
+            current = image.stat()
+            report['checks']['source-image-unchanged'] = VM.descriptor_digest(fd) == args.sha256 and all(
+                getattr(current, field) == getattr(info, field)
+                for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+            needed = {'real-v4l2-loopback-preflight', 'chromium-camera-open-during-output-progress',
+                      'native-selector-refuses-non-usb-fixture',
+                      'chromium-real-capture-dequeues', 'observed-boundaries-intact',
+                      'packaged-cleanup', 'guest-completed', 'source-image-unchanged',
+                      'shared-observer',
+                      'permission-prompt-surface', 'preview-surface-with-camera-open'}
+            if 'failure' not in report and all(report['checks'].get(name) for name in needed):
+                report['verdict'] = 'PASS' if report['checks'].get('decoded-public-transaction-surface') else 'CAPTURE_ONLY'
+            if not report['checks'].get('decoded-public-transaction-surface'):
+                report['claims_excluded'].append('successful QR decoder/PSBT review not observed')
+            report['surface_review_required'] = 'Inspect retained permission/preview/decoded screenshots; OCR assertions alone are not a human review'
+            VM.write_new(output / 'verdict.json', (json.dumps(report, indent=2, sort_keys=True) + '\n').encode())
+        print('CAMERA VM ' + report['verdict'], flush=True)
+        return {'PASS': 0, 'CAPTURE_ONLY': 2, 'FAIL': 1}[report['verdict']]
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Exception, KeyboardInterrupt) as error:
+        print('CAMERA VM FAIL: unavailable prerequisite or invalid input (' + type(error).__name__ + ')', file=sys.stderr)
+        sys.exit(1)

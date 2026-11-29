@@ -16,7 +16,6 @@ import time
 SESSION = 'rockos-kiosk-session.service'
 PREPARE = 'rockos-kiosk-prepare.service'
 SEAT = 'rockos-kiosk-seat.service'
-PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 CANARY = 'rockos-qualification-public-canary-v1'
 PUBLIC = b'RockOS qualification PUBLIC CANARY v1\n'
 FLAGS = ('network_socket_denied', 'host_surfaces_hidden', 'runtime_read_only',
@@ -199,9 +198,12 @@ class Observer:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 raise RuntimeError('untrusted guest identity')
         runtime = json.loads(capped(manifest, 1024 * 1024))
+        self.application_sha256 = runtime['application'].get('html_sha256', '')
+        self.camera_policy = runtime.get('standalone_policy', {}).get('camera')
         identified = capped(profile, 128).strip() == 'standalone-development' and \
             runtime['profile'] == 'standalone-development' and \
-            runtime['application_measured_sha256'] == PIN
+            re.fullmatch(r'[0-9a-f]{64}', self.application_sha256) is not None and \
+            runtime['application_measured_sha256'] == self.application_sha256
         self.check('development_guest_identity', identified)
         if not identified:
             raise RuntimeError('not the qualification guest')
@@ -453,13 +455,36 @@ class Observer:
                     finally:
                         os.close(descriptor)
                     report = json.loads(data)
-                    self.check('inner_confinement', set(report) == set(FLAGS) | {'html_sha256'}
+                    expected_fields = set(FLAGS) | {'html_sha256'}
+                    camera_valid = True
+                    if self.camera_policy is not None:
+                        expected_fields.add('camera')
+                        camera = report.get('camera', {})
+                        if self.camera_policy.get('enabled') is False:
+                            camera_valid = camera == {'enabled': False}
+                        else:
+                            expected_driver, expected_selection = 'uvcvideo', 'usb'
+                            if self.args.environment == 'vm':
+                                expected_driver, expected_selection = 'v4l2 loopback', 'vm-v4l2loopback'
+                            camera_valid = (
+                                set(camera) == {'enabled', 'node', 'major', 'minor',
+                                                'driver', 'selection', 'enumeration'} and
+                                camera.get('enabled') is True and
+                                re.fullmatch(r'/dev/video[0-9]+', camera.get('node', '')) is not None and
+                                type(camera.get('major')) is int and camera['major'] > 0 and
+                                type(camera.get('minor')) is int and camera['minor'] >= 0 and
+                                camera.get('driver') == expected_driver and
+                                camera.get('selection') == expected_selection and
+                                camera.get('enumeration') == 'device-node-only')
+                        self.check('inner_camera_policy', camera_valid)
+                    self.check('inner_confinement', set(report) == expected_fields
                                and all(report.get(flag) is True for flag in FLAGS)
-                               and report.get('html_sha256') == PIN)
+                               and report.get('html_sha256') == self.application_sha256
+                               and camera_valid)
                     for flag in FLAGS:
                         self.check('inner_' + flag, report.get(flag) is True)
-                    if report.get('html_sha256') == PIN:
-                        self.emit('QUALIFICATION HASH html_sha256=' + PIN)
+                    if report.get('html_sha256') == self.application_sha256:
+                        self.emit('QUALIFICATION HASH html_sha256=' + self.application_sha256)
                     self.inner_seen = True
                 except (FileNotFoundError, ProcessLookupError, PermissionError):
                     continue

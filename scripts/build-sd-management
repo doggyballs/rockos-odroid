@@ -28,7 +28,7 @@ LIMITATIONS = [
     'Host private key exists only in guest RAM; verify the full current fingerprint on trusted local HDMI after End Session or serial on every boot/restart',
     'Root/application network prohibition and browser sandbox are unchanged',
     'qualify and qualify-crash observe normal/forced-crash cleanup; qualify-power holds public canaries for 300 seconds and expiry is FAIL; all stop the kiosk, restart is explicit',
-    'camera reports bounded USB/V4L2 capabilities without streaming frames, changing formats, loading drivers or granting browser device access',
+    'camera reports bounded USB/V4L2 capabilities without streaming frames, changing formats, loading drivers or granting browser device access; any camera-trial grant is separately fixed in the pinned root policy',
     'The local-only post-cleanup tty1 page follows the current lease and live daemon identity; unavailable state never supplies a fingerprint',
     'No hardware writes, native display/touch acceptance, secure erasure or production security certification',
 ]

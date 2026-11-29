@@ -430,7 +430,7 @@ class QMP:
                 return response['return']
         raise RuntimeError('QMP event bound exceeded')
 
-    def screendump(self, path):
+    def screendump(self, path, *, require_content=True):
         require(not os.path.lexists(path), 'Framebuffer output already exists')
         self.execute('screendump', {'filename': str(path), 'format': 'ppm'})
         info = path.lstat()
@@ -438,8 +438,9 @@ class QMP:
                 'Framebuffer output exceeds bound')
         header, geometry, maximum, pixels = path.read_bytes().split(b'\n', 3)
         require(header == b'P6' and geometry == b'1024 600' and maximum == b'255'
-                and len(pixels) == 1024 * 600 * 3 and len(set(pixels)) > 1,
-                'Framebuffer is not the expected nonblank 1024x600 scanout')
+                and len(pixels) == 1024 * 600 * 3
+                and (not require_content or len(set(pixels)) > 1),
+                'Framebuffer is not the required 1024x600 scanout')
 
 
 def exercise(process, serial, work, port, client, wrong_client, report, qmp, output):

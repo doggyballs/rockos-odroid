@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "enabled": true,
+  "vid": "1bcf",
+  "pid": "c001",
+  "driver": "uvcvideo"
+}

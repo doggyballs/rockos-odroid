@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build a signed-snapshot ARM64 userspace tar; never install, boot or flash it."""
 import argparse
+import gzip
+import io
 import hashlib
 import json
 import os
@@ -56,7 +58,7 @@ def link(root, name, target):
     path.symlink_to(target)
 
 
-def standalone(root, profile):
+def standalone(root, profile, camera=None):
     overlay = BASE / 'config/standalone'
     installed = {}
     for source in sorted(overlay.rglob('*')):
@@ -66,11 +68,15 @@ def standalone(root, profile):
         body = source.read_bytes()
         put(root, name, body)
         installed[name] = hashlib.sha256(body).hexdigest()
-    for name in ('rockos-kiosk', 'rockos-chromium'):
+    for name in ('rockos-kiosk', 'rockos-chromium', 'rockos-camera'):
         body = (BASE / 'scripts' / name).read_bytes()
         destination = 'usr/libexec/' + name
         put(root, destination, body, 0o755)
         installed[destination] = hashlib.sha256(body).hexdigest()
+    if camera is not None:
+        body = (json.dumps(camera, indent=2) + '\n').encode()
+        put(root, 'etc/rockos/camera.json', body)
+        installed['etc/rockos/camera.json'] = hashlib.sha256(body).hexdigest()
     # PID 1 cannot create this bind destination once the system root is read-only.
     session = root / 'opt/rockos-session'
     session.mkdir(mode=0o755)
@@ -154,6 +160,7 @@ def standalone(root, profile):
     for name in generators:
         link(root, 'etc/systemd/system-generators/' + name, '/dev/null')
     return {'installed_input_sha256': installed, 'masked_units': sorted(masked),
+            'camera': camera or {'schema': 1, 'enabled': False},
             'removed_enablement': inherited, 'enabled_units': enabled,
             'disabled_generators': list(generators),
             'diagnostics': 'bounded volatile journal' if development else 'sanitized console status only',
@@ -170,8 +177,16 @@ def run(args):
     return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
 
 
-def verified_html(path, pin):
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', pin['release']):
+def verified_html(path, pin, profile):
+    channel = pin.get('channel', 'release')
+    if channel == 'edge':
+        commit = pin.get('source_commit', '')
+        if (profile != 'standalone-development' or
+                not re.fullmatch(r'[0-9a-f]{40}', commit) or
+                pin.get('release') != 'edge-' + commit or
+                pin.get('development_only') is not True):
+            raise RuntimeError('Edge artifacts require an immutable development-only identity')
+    elif channel != 'release' or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', pin['release']):
         raise RuntimeError('Invalid pinned release identifier')
     if not re.fullmatch(r'[0-9a-f]{64}', pin['html_sha256']):
         raise RuntimeError('Invalid pinned HTML digest')
@@ -181,15 +196,28 @@ def verified_html(path, pin):
     return data
 
 
-def customize(root, html, profile):
+def camera_policy(path, profile):
+    if path is None:
+        return None
+    policy = json.loads(path.read_text())
+    expected = {'schema': 1, 'enabled': True, 'vid': '1bcf',
+                'pid': 'c001', 'driver': 'uvcvideo'}
+    if (profile != 'standalone-development' or policy != expected or
+            type(policy.get('schema')) is not int or type(policy.get('enabled')) is not bool):
+        raise RuntimeError('Camera trial requires the exact development USB policy')
+    return policy
+
+
+def customize(root, html, profile, pin_path, camera_path):
     config = json.loads(CONFIG.read_text())
-    pin = json.loads(PIN.read_text())
-    data = verified_html(html, pin)
+    pin = json.loads(pin_path.read_text())
+    data = verified_html(html, pin, profile)
+    camera = camera_policy(camera_path, profile)
     destination = root / 'opt/rockos-dev/releases' / pin['release']
     destination.mkdir(parents=True)
     (destination / 'entropylab.html').write_bytes(data)
     (destination / 'entropylab.html').chmod(0o444)
-    (root / 'opt/rockos-dev/release.json').write_text(PIN.read_text())
+    (root / 'opt/rockos-dev/release.json').write_text(pin_path.read_text())
     if profile != 'runtime':
         for directory in (root / 'opt', root / 'opt/rockos-dev',
                           root / 'opt/rockos-dev/releases', destination):
@@ -230,7 +258,7 @@ def customize(root, html, profile):
     for name in ('etc/resolv.conf', 'etc/hostname', 'etc/machine-id', 'var/lib/dbus/machine-id'):
         (root / name).unlink(missing_ok=True)
     report = root / 'usr/share/rockos'
-    policy = standalone(root, profile) if profile != 'runtime' else None
+    policy = standalone(root, profile, camera) if profile != 'runtime' else None
     report.mkdir(parents=True)
     manifest = {
         'schema_version': 1, 'runtime': config, 'application': pin,
@@ -266,6 +294,8 @@ def assemble(args, staging):
     hook = shlex.join(['/usr/bin/python3', str(staging / 'scripts/build-debian-runtime'), '_customize'])
     hook += ' "$1" ' + shlex.quote(str(staging / 'entropylab.html'))
     hook += ' --profile=' + args.profile
+    if args.camera_policy is not None:
+        hook += ' --camera-policy=' + shlex.quote(str(staging / 'config/camera-policy.json'))
     packages = config['packages'] + (config['standalone_packages'] if args.profile != 'runtime' else [])
     command = ['mmdebstrap', '--mode=' + args.mode, '--format=tar',
                '--architectures=' + config['architecture'], '--variant=' + config['variant'],
@@ -316,8 +346,9 @@ def assemble(args, staging):
 
 def build(args):
     config = json.loads(CONFIG.read_text())
-    pin = json.loads(PIN.read_text())
-    data = verified_html(args.html, pin)
+    pin = json.loads(args.application_pin.read_text())
+    data = verified_html(args.html, pin, args.profile)
+    camera_policy(args.camera_policy, args.profile)
     if os.path.lexists(args.output):
         raise RuntimeError('Refusing to replace existing output: ' + str(args.output))
     builder_version = run(['mmdebstrap', '--version'])
@@ -334,10 +365,12 @@ def build(args):
         inputs = {
             'scripts/build-debian-runtime': Path(__file__).read_bytes(),
             'config/debian-runtime.json': CONFIG.read_bytes(),
-            'config/entropylab-release.json': PIN.read_bytes(),
+            'config/entropylab-release.json': args.application_pin.read_bytes(),
             'entropylab.html': data,
             'archive-keyring.gpg': keyring,
         }
+        if args.camera_policy is not None:
+            inputs['config/camera-policy.json'] = args.camera_policy.read_bytes()
         if args.profile != 'runtime':
             overlay = BASE / 'config/standalone'
             if not overlay.is_dir() or overlay.is_symlink():
@@ -349,7 +382,7 @@ def build(args):
                 if not stat.S_ISREG(info.st_mode):
                     raise RuntimeError('Standalone inputs must be regular files: ' + str(path))
                 inputs[path.relative_to(BASE).as_posix()] = path.read_bytes()
-            for name in ('rockos-kiosk', 'rockos-chromium'):
+            for name in ('rockos-kiosk', 'rockos-chromium', 'rockos-camera'):
                 path = BASE / 'scripts' / name
                 if not stat.S_ISREG(path.lstat().st_mode):
                     raise RuntimeError('Startup script must be a regular file: ' + name)
@@ -371,6 +404,111 @@ def build(args):
         assemble(args, staging)
 
 
+def refresh(args):
+    """Replace owned policy/application files without rebuilding pinned packages."""
+    profile = 'standalone-development'
+    pin = json.loads(args.application_pin.read_text())
+    data = verified_html(args.html, pin, profile)
+    camera = camera_policy(args.camera_policy, profile)
+    if not re.fullmatch(r'[0-9a-f]{64}', args.base_sha256):
+        raise RuntimeError('Invalid base runtime digest')
+    if os.path.lexists(args.output):
+        raise RuntimeError('Refusing to replace existing output')
+    with args.base_tar.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != args.base_sha256:
+            raise RuntimeError('Base runtime digest mismatch')
+    replacements = {}
+    for source in sorted((BASE / 'config/standalone').rglob('*')):
+        info = source.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError('Unsafe standalone input')
+        name = source.relative_to(BASE / 'config/standalone').as_posix()
+        replacements[name] = (source.read_bytes(), 0o644)
+    for name in ('rockos-kiosk', 'rockos-chromium', 'rockos-camera'):
+        replacements['usr/libexec/' + name] = ((BASE / 'scripts' / name).read_bytes(), 0o755)
+    if camera is not None:
+        replacements['etc/rockos/camera.json'] = (
+            (json.dumps(camera, indent=2) + '\n').encode(), 0o644)
+    installed = {name: hashlib.sha256(body).hexdigest()
+                 for name, (body, _mode) in replacements.items()}
+    manifest_name = 'usr/share/rockos/runtime-manifest.json'
+    with tarfile.open(args.base_tar) as archive:
+        names = {}
+        for member in archive:
+            name = member.name.removeprefix('./').rstrip('/')
+            if name in names or name.startswith('/') or '..' in name.split('/'):
+                raise RuntimeError('Unsafe or duplicate base runtime member')
+            names[name] = member
+        manifest = json.load(archive.extractfile(names[manifest_name]))
+        if manifest['profile'] != profile:
+            raise RuntimeError('Refresh requires a pinned standalone-development base')
+        old_pin = json.load(archive.extractfile(names['opt/rockos-dev/release.json']))
+        if old_pin != manifest['application']:
+            raise RuntimeError('Base application metadata mismatch')
+        old_html = archive.extractfile(
+            names['opt/rockos-dev/releases/' + old_pin['release'] + '/entropylab.html'])
+        if hashlib.file_digest(old_html, 'sha256').hexdigest() != manifest['application_measured_sha256']:
+            raise RuntimeError('Base application digest mismatch')
+        old_inputs = manifest['standalone_policy']['installed_input_sha256']
+        for name, digest in old_inputs.items():
+            member = names[name]
+            if (not member.isfile() or member.uid != 0 or member.gid != 0 or
+                    hashlib.file_digest(archive.extractfile(member), 'sha256').hexdigest() != digest):
+                raise RuntimeError('Base policy input mismatch: ' + name)
+    manifest['application'] = pin
+    manifest['application_measured_sha256'] = pin['html_sha256']
+    manifest['standalone_policy']['installed_input_sha256'] = installed
+    manifest['standalone_policy']['camera'] = camera or {'schema': 1, 'enabled': False}
+    manifest['policy_refresh'] = {
+        'base_runtime_sha256': args.base_sha256,
+        'builder_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'package_bytes': 'Unchanged from pinned base; execution_smoke/build_inputs describe that base',
+        'application_pin_sha256': hashlib.sha256(args.application_pin.read_bytes()).hexdigest(),
+    }
+    replacements[manifest_name] = ((json.dumps(manifest, indent=2) + '\n').encode(), 0o644)
+    replacements['opt/rockos-dev/release.json'] = (args.application_pin.read_bytes(), 0o444)
+    release_directory = 'opt/rockos-dev/releases/' + pin['release']
+    replacements[release_directory + '/entropylab.html'] = (data, 0o444)
+    removed = set(old_inputs) - set(installed)
+    removed.add('etc/rockos/camera.json')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=args.output.parent, suffix='.partial') as temporary:
+        with tarfile.open(args.base_tar, 'r|*') as source, \
+                gzip.GzipFile(filename='', fileobj=temporary, mode='wb', compresslevel=1, mtime=0) as compressed, \
+                tarfile.open(fileobj=compressed, mode='w|') as target:
+            for member in source:
+                name = member.name.removeprefix('./').rstrip('/')
+                if (name in replacements or name in removed or
+                        name.startswith('opt/rockos-dev/releases/')):
+                    continue
+                target.addfile(member, source.extractfile(member) if member.isfile() else None)
+            directory = tarfile.TarInfo('./' + release_directory)
+            directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+            target.addfile(directory)
+            for name, (body, mode) in sorted(replacements.items()):
+                member = tarfile.TarInfo('./' + name)
+                member.size, member.mode = len(body), mode
+                target.addfile(member, io.BytesIO(body))
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        with tarfile.open(temporary.name) as archive:
+            for name, (body, mode) in replacements.items():
+                member = archive.getmember('./' + name)
+                if (member.uid != 0 or member.gid != 0 or member.mode != mode or
+                        archive.extractfile(member).read() != body):
+                    raise RuntimeError('Refreshed runtime verification failed: ' + name)
+        os.chmod(temporary.name, 0o644)
+        os.link(temporary.name, args.output)
+    with args.output.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    print(json.dumps({'artifact': str(args.output), 'sha256': digest,
+                      'base_runtime_sha256': args.base_sha256, 'profile': profile,
+                      'application': pin, 'camera': camera,
+                      'qualification': 'Unqualified refreshed userspace; runtime smoke required'}, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -380,15 +518,28 @@ def main():
     public.add_argument('--mode', choices=('unshare', 'root'), default='unshare')
     public.add_argument('--keyring', type=Path, default=Path('/usr/share/keyrings/debian-archive-keyring.gpg'))
     public.add_argument('--profile', choices=PROFILES, default='runtime')
+    public.add_argument('--application-pin', type=Path, default=PIN)
+    public.add_argument('--camera-policy', type=Path)
+    update = commands.add_parser('refresh', help='Refresh policy/application in a pinned development tar')
+    update.add_argument('--base-tar', type=Path, required=True)
+    update.add_argument('--base-sha256', required=True)
+    update.add_argument('--html', type=Path, required=True)
+    update.add_argument('--application-pin', type=Path, required=True)
+    update.add_argument('--camera-policy', type=Path)
+    update.add_argument('--output', type=Path, required=True)
     internal = commands.add_parser('_customize')
     internal.add_argument('root', type=Path)
     internal.add_argument('html', type=Path)
     internal.add_argument('--profile', choices=PROFILES, default='runtime')
+    internal.add_argument('--application-pin', type=Path, default=PIN)
+    internal.add_argument('--camera-policy', type=Path)
     args = parser.parse_args()
     if args.command == 'build':
         build(args)
+    elif args.command == 'refresh':
+        refresh(args)
     else:
-        customize(args.root, args.html, args.profile)
+        customize(args.root, args.html, args.profile, args.application_pin, args.camera_policy)
 
 
 if __name__ == '__main__':

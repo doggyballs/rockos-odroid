@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Root-owned opt-in camera selection and exact standalone device authorization."""
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+
+CONFIG = Path('/etc/rockos/camera.json')
+PROFILE = Path('/etc/rockos/profile')
+OWNER = Path('/run/rockos-kiosk-owned')
+STATE = Path('/run/rockos-camera-owned.json')
+DROPIN_DIR = Path('/run/systemd/system/rockos-kiosk-session.service.d')
+DROPIN = DROPIN_DIR / '60-rockos-camera.conf'
+HEADER = '# Managed by rockos-camera; volatile standalone session authorization.\n'
+POLICY = {'schema': 1, 'enabled': True, 'vid': '1bcf', 'pid': 'c001', 'driver': 'uvcvideo'}
+VIDIOC_QUERYCAP = 0x80685600
+CAPTURE = 0x00000001
+OUTPUT = 0x00000002
+STREAMING = 0x04000000
+DEVICE_CAPS = 0x80000000
+META_CAPTURE = 0x00800000
+
+
+class NotCapture(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def trusted(path, directory=False, root_uid=0):
+    info = path.lstat()
+    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == root_uid and not info.st_mode & 0o022,
+            'Unsafe camera policy/state path')
+
+
+def query(descriptor):
+    data = bytearray(104)
+    fcntl.ioctl(descriptor, VIDIOC_QUERYCAP, data, True)
+    driver, card, bus, _, capabilities, device_caps = struct.unpack_from('=16s32s32sIII', data)
+    effective = device_caps if capabilities & DEVICE_CAPS else capabilities
+    if (effective & (CAPTURE | STREAMING) != CAPTURE | STREAMING
+            or effective & (OUTPUT | META_CAPTURE)):
+        raise NotCapture('Camera is not a streaming single-plane video capture node')
+    return {'driver': driver.split(b'\0', 1)[0].decode('ascii'),
+            'card': card.split(b'\0', 1)[0].decode('utf-8', errors='replace'),
+            'bus_info': bus.split(b'\0', 1)[0].decode('ascii'),
+            'capabilities': effective}
+
+
+def usb_identity(node):
+    device = (Path('/sys/class/video4linux') / Path(node).name / 'device').resolve(strict=True)
+    require((device / 'driver').resolve(strict=True).name == POLICY['driver'],
+            'Camera is not bound to the approved USB video driver')
+    for ancestor in (device, *device.parents):
+        if (ancestor / 'idVendor').exists() and (ancestor / 'idProduct').exists():
+            require((ancestor / 'subsystem').resolve(strict=True).name == 'usb',
+                    'Camera identity is not USB-backed')
+            require((ancestor / 'idVendor').read_text().strip() == POLICY['vid']
+                    and (ancestor / 'idProduct').read_text().strip() == POLICY['pid'],
+                    'Camera USB identity does not match policy')
+            return {'vid': POLICY['vid'], 'pid': POLICY['pid'], 'usb_path': str(ancestor)}
+    raise RuntimeError('Camera has no physical USB ancestry')
+
+
+def node_identity(info):
+    require(stat.S_ISCHR(info.st_mode), 'Camera path is not a character device')
+    return {'major': os.major(info.st_rdev), 'minor': os.minor(info.st_rdev),
+            'inode': info.st_ino, 'filesystem': info.st_dev}
+
+
+def open_capture(node):
+    require(isinstance(node, str) and re.fullmatch(r'/dev/video[0-9]+', node) is not None,
+            'Invalid camera node path')
+    before = node_identity(Path(node).lstat())
+    descriptor = os.open(node, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        require(node_identity(os.fstat(descriptor)) == before, 'Camera node changed while opening')
+        return descriptor, before, query(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def select_real_node(node, expected_driver='uvcvideo', usb=True):
+    # The VM fixture replaces select(), not policy. It may select only a real
+    # v4l2loopback capture endpoint; no policy key can enable this fixture path.
+    require((usb and expected_driver == POLICY['driver'])
+            or (not usb and expected_driver == 'v4l2 loopback'), 'Unsupported capture selection')
+    identity = usb_identity(node) if usb else {}
+    descriptor, device, capability = open_capture(node)
+    try:
+        require(capability['driver'] == expected_driver, 'Unexpected capture driver')
+        if usb:
+            number = str(device['major']) + ':' + str(device['minor'])
+            sysfs = Path('/sys/class/video4linux') / Path(node).name
+            require((sysfs / 'dev').read_text().strip() == number and
+                    (Path('/sys/dev/char') / number).resolve(strict=True) == sysfs.resolve(strict=True),
+                    'Camera device node does not match its USB sysfs identity')
+            require(usb_identity(node) == identity, 'USB identity changed during selection')
+        return {'schema': 1, 'enabled': True, 'node': node,
+                'selection': 'usb' if usb else 'vm-v4l2loopback',
+                'enumeration': 'device-node-only', **device, **capability, **identity}
+    finally:
+        os.close(descriptor)
+
+
+def select():
+    if not os.path.lexists(CONFIG):
+        return None
+    for path in (Path('/'), Path('/etc'), CONFIG.parent):
+        trusted(path, True)
+    trusted(CONFIG)
+    policy = json.loads(CONFIG.read_text())
+    require(type(policy) is dict and type(policy.get('schema')) is int
+            and type(policy.get('enabled')) is bool, 'Invalid camera policy schema')
+    if policy == {'schema': 1, 'enabled': False}:
+        return None
+    require(policy == POLICY, 'Unsupported camera opt-in policy')
+    trusted(PROFILE)
+    require(PROFILE.read_text().strip() == 'standalone-development',
+            'Camera opt-in requires standalone-development')
+    require(os.statvfs(CONFIG).f_flag & os.ST_RDONLY, 'Camera policy must be immutable')
+    candidates = []
+    for entry in sorted(Path('/sys/class/video4linux').glob('video[0-9]*')):
+        node = '/dev/' + entry.name
+        try:
+            usb_identity(node)
+        except (OSError, RuntimeError):
+            continue
+        try:
+            candidates.append(select_real_node(node))
+        except NotCapture:
+            continue
+    require(len(candidates) == 1, 'Approved streaming camera absent or ambiguous')
+    return candidates[0]
+
+
+def assert_clean():
+    require(not os.path.lexists(STATE) and not os.path.lexists(DROPIN),
+            'Camera authorization already exists; refusing foreign or stale state')
+
+
+def owner_identity():
+    trusted(OWNER)
+    info = OWNER.stat()
+    return {'inode': info.st_ino, 'filesystem': info.st_dev}
+
+
+def grant(selected):
+    require(re.fullmatch(r'/dev/video[0-9]+', selected['node']) is not None,
+            'Invalid camera grant path')
+    return HEADER + '[Service]\nDeviceAllow=' + selected['node'] + ' rw\n'
+
+
+def prepare(selected, payload):
+    require(os.geteuid() == 0, 'Camera preparation requires root')
+    assert_clean()
+    if selected is None:
+        return
+    # The kiosk marker and lock own this transaction, including failed prepare.
+    owner = owner_identity()
+    trusted(payload, True)
+    for path in (Path('/run'), Path('/run/systemd'), Path('/run/systemd/system')):
+        trusted(path, True)
+    directory_created = not os.path.lexists(DROPIN_DIR)
+    if not directory_created:
+        trusted(DROPIN_DIR, True)
+    contents = grant(selected)
+    state = {'schema': 1, 'owner': owner, 'dropin': contents,
+             'directory_created': directory_created}
+    with STATE.open('x') as file:
+        file.write(json.dumps(state) + '\n')
+    STATE.chmod(0o600)
+    if directory_created:
+        DROPIN_DIR.mkdir(mode=0o755)
+    with (payload / 'camera.json').open('x') as file:
+        file.write(json.dumps(selected, sort_keys=True) + '\n')
+    with (payload / 'camera-helper').open('xb') as file:
+        file.write(Path(__file__).read_bytes())
+    with DROPIN.open('x') as file:
+        file.write(contents)
+    DROPIN.chmod(0o644)
+    subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=10)
+
+
+def cleanup():
+    require(os.geteuid() == 0, 'Camera cleanup requires root')
+    if not os.path.lexists(STATE):
+        return
+    trusted(STATE)
+    state = json.loads(STATE.read_text())
+    require(state['schema'] == 1 and state['owner'] == owner_identity(),
+            'Camera authorization belongs to another session')
+    require(state['dropin'].startswith(HEADER), 'Unrecognized camera authorization state')
+    if os.path.lexists(DROPIN):
+        trusted(DROPIN_DIR, True)
+        trusted(DROPIN)
+        require(DROPIN.read_text() == state['dropin'], 'Camera drop-in was replaced; refusing removal')
+        DROPIN.unlink()
+    subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=10)
+    if state['directory_created'] and DROPIN_DIR.exists():
+        try:
+            DROPIN_DIR.rmdir()
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY:
+                raise
+    STATE.unlink()
+
+
+def snapshot(payload, root_uid=0):
+    path = payload / 'camera.json'
+    trusted(payload, True, root_uid=root_uid)
+    trusted(path, root_uid=root_uid)
+    selected = json.loads(path.read_text())
+    require(selected['schema'] == 1 and selected['enabled'] is True
+            and selected['enumeration'] == 'device-node-only'
+            and selected['selection'] in ('usb', 'vm-v4l2loopback'), 'Invalid selected camera metadata')
+    return selected
+
+
+def revalidate(selected, physical=True):
+    if physical:
+        actual = select_real_node(selected['node'], expected_driver=selected['driver'],
+                                  usb=selected['selection'] == 'usb')
+        require(actual == selected, 'Selected camera identity changed before sandbox launch')
+    else:
+        # No host sysfs/udev in the browser. The mount must retain the exact inode
+        # selected and checked against physical identity outside this boundary.
+        descriptor, device, capability = open_capture(selected['node'])
+        try:
+            require(all(selected[key] == value for key, value in {**device, **capability}.items()),
+                    'Camera mount differs from the root-selected capture device')
+        finally:
+            os.close(descriptor)
+
+
+def boundary(selected):
+    revalidate(selected, physical=False)
+    return {key: selected[key] for key in
+            ('enabled', 'node', 'major', 'minor', 'driver', 'selection', 'enumeration')}

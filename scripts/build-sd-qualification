@@ -24,7 +24,6 @@ BOOT_OFFSET, BOOT_SIZE, ROOT_OFFSET, ROOT_SIZE = (
 CPIO_ENTRY = CONVENTIONS['cpio_entry']
 MIB = 1024 * 1024
 BOOT_FILES = ('Image', 'rk3566-odroid-m1s.dtb', 'initrd.img', 'boot.cmd', 'boot.scr')
-PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 PUBLIC_PSBT_SHA256 = '4dd0ad4f5eb5658fa2e09c5c3307a852a4ad66f132b72e7647c2f86679455440'
 
 
@@ -271,7 +270,8 @@ def assemble(args, *, initrd_transform=None, report_transform=None):
         dump(root, '/opt/rockos-dev/release.json', work / 'release.json')
         runtime, release = bounded_json(work / 'runtime.json'), bounded_json(work / 'release.json')
         require(runtime['profile'] == manifest['runtime_profile'] and
-                runtime['application_measured_sha256'] == PIN and release['html_sha256'] == PIN and
+                re.fullmatch(r'[0-9a-f]{64}', release.get('html_sha256', '')) is not None and
+                runtime['application_measured_sha256'] == release['html_sha256'] and
                 runtime['application'] == release, 'Runtime/application manifest mismatch')
         # Root verification is complete; release staging space before image copy.
         root.unlink()

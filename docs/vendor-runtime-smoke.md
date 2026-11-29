@@ -2479,3 +2479,114 @@ bounded mode enumeration only. Live capture, focus, actual frame rate and
 public-fixture QR decoding remain unverified. MJPEG1280x720 at30fps is an
 advertised candidate for a later bounded capture test, not an accepted operating
 mode or production camera configuration.
+
+### Integrated camera/QR trial — 2026-11-12 (not accepted)
+
+The separate development trial pins unchanged upstream HTML at commit
+`5edc4398bc421b762c7de73c2a9a232abba4b62c`, SHA-256
+`f186a4de354d8ee1c67e21b587890267bee2657fe4e4bddebb3f5f3240767499`.
+See `config/entropylab-camera-trial.json`: this unsigned edge artifact is
+public-data-only, not signer approval or a reproduced source-to-artifact build.
+
+Integrated candidate `/dev/shm/rockos-m1s-camera-trial-v3-20261112.img`
+is 2,298,478,592 bytes, SHA-256
+`4d5a4d117188d5d0aa4fb6b7b3bb2e7be594829e883887ad4871e0835807f581`.
+Read-only `flash-sd --check` passed its hash and the currently attached removable
+card's metadata. This is not write/readback or native boot acceptance. No media
+was written during this preparation; preserve the accepted rollback and eMMC.
+
+`artifacts/camera-trial-20261112/vm-23-loopback/verdict.json` records
+**CAPTURE_ONLY**, not a QR pass. The ARM64 VM uses a separately pinned
+v4l2loopback module, real V4L2 capture, and ordinary UI permission selection;
+it does not inject application code or auto-grant camera permission. The
+fixture checks discrete capture and exact public-frame readback. Capability
+validation permits the V4L2 core's EXT_PIX_FORMAT metadata bit while still
+requiring the expected capture/output, streaming and read/write capabilities.
+
+Observed: Chromium's permission bubble displayed the moving fixture and then
+the public QR; the kernel observer counted 3,003 Chromium capture dequeues.
+The native selector refused the non-USB fixture. Boundary, shared-observer,
+packaged-cleanup and source-image-unchanged checks passed. Screenshot
+`permission.png` records the real permission request. The `preview` role's
+descriptor/dequeue checks alone do not establish an application-level preview:
+the permission bubble itself captures frames.
+
+Unresolved: initial navigation displayed a blank page until an ordinary reload.
+An uninterrupted scan after granting access displayed “The scan failed.
+Nothing was loaded.” No decoded transaction was observed. Normal-window
+diagnosis is separate from kiosk acceptance; do not promote this candidate
+based on camera enumeration or the permission preview. Physical USB capture,
+focus, optical QR decoding and native performance remain unverified.
+
+The qualifier now additionally requires visible “Stop camera”/“Close”
+application controls and rejects the camera-permission bubble for a preview
+role. Offline replay through its actual screenshot/OCR action rejected both
+retained v23 non-application preview frames. This regression check uses recorded
+screenshots and serial samples, not a new live-capture acceptance run.
+
+The unaccepted v3 candidate is durably preserved at
+`artifacts/camera-trial-20261112/rockos-m1s-camera-trial-v3-20261112.img.xz`,
+archive SHA-256
+`27ac1be8bc7c625f9908ae1d5b389c8c44eb8ad925489d7bb8e2c00c400f4e80`.
+Full decompression matched the raw-image pin; persistent/RAM archive byte
+comparison and `sync -f` passed. The adjacent build manifest and
+`preservation.json` retain provenance. Preservation is not deployment approval.
+
+Normal-window diagnostic `vm-27-exit-diagnostic` identified the first caught
+scanner failure as **Error: TIMEOUT**, paused on promise rejection, rather than
+a camera-permission refusal. Screenshot `decoder-exception-settled.png` retains
+the debugger surface. The unchanged pinned HTML itself sets the QR worker
+`timeoutMs` default to `4e3` and rejects the outstanding decode with `TIMEOUT`
+from that timer. No earlier exception pause occurred in this attempt. This
+identifies the watchdog path, not whether worker startup or decoding consumed
+the deadline, and does not prove native-board timing. The diagnostic resumed
+and passed packaged cleanup, shared-observer, boundary and unchanged-image
+checks. Neither the application nor its deadline was modified.
+
+Native opt-in is `config/camera-trial.json`: USB VID/PID `1bcf:c001`, driver
+`uvcvideo`, `standalone-development` only. Missing or explicitly disabled policy
+keeps camera access off; an enabled policy requires exactly one eligible
+matching capture node. It does not grant microphone access or authorize a
+production profile. VM loopback selection remains separate from native USB
+selection.
+
+VM29 also exposed a process-exit race in the observer: globbing
+`/proc/PID/root/dev` can silently return no entries after a Chromium process
+exits. The observer now pins the device directory with an open descriptor
+before enumerating and checking the exact video node. A Linux process-lifetime
+smoke reproduced the old empty-glob behavior and verified that the pinned
+directory retains its entries after exit. The exact-device and no-audio checks
+remain enforced. Live ARM64 VM30 subsequently passed observed boundaries,
+shared-observer, packaged cleanup and unchanged-image checks with the fix.
+VM30 was startup diagnosis only, not a camera/QR acceptance run. Its kernel
+probe captured the startup kernel-origin SIGKILL but no `audit_seccomp`
+decision; this does not establish seccomp as the cause of that signal.
+
+VM31 and VM32 did not reach browser readiness because the disposable diagnostic
+wrappers generated incorrectly indented guest cleanup code. These attempts
+provide no signal-origin evidence and are not product startup regressions.
+The kill-origin wrapper was corrected and its generated guest compiled before
+the next VM attempt. The v3 image remained unchanged in the failed attempts.
+
+The latest removable-SD preflight again passed for `/dev/sdb`, size
+15,931,539,456 bytes, reader serial `000000002961`, against the pinned v3 image.
+This was `scripts/flash-sd --check`: image hash and metadata only, no media
+writes, readback verification or deployment approval. The reader serial does
+not uniquely identify the card.
+
+VM34 retained bounded exit-origin records (VM33's oversized trace record had
+been discarded by the existing 4096-byte serial limit; the diagnostic now
+emits eight records per message). The observed sequence was:
+`chromium-365 do_group_exit(code=0)` at156.648279,
+`zap_other_threads` at156.648345, then sibling-thread exit handling and
+`PerfettoTrace-367 SIGKILL/code=128` at156.851287. This supports process-exit
+cleanup, not the earlier interpretation of that SIGKILL as proof of a fatal
+seccomp decision. Why the initial child exited and navigation stayed blank is
+still unresolved. No confinement was relaxed.
+
+VM34 passed boundary, shared-observer, packaged-cleanup and unchanged-image
+checks; its verdict remains DIAGNOSTIC_ONLY, not camera/QR acceptance.
+The remaining hardware prerequisite is a coordinated public-data native trial
+to compare cold startup and the unchanged four-second QR deadline on the
+ODROID. Emulated capture, debugger observations and SD preflight do not replace
+that test or authorize flashing. The accepted rollback and eMMC are untouched.

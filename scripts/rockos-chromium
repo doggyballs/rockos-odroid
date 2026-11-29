@@ -3,6 +3,8 @@
 import argparse
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -42,20 +44,31 @@ def manual_only():
         raise RuntimeError('Standalone kiosk owns session paths; use its service controller')
 
 
-def trusted(path, directory=False):
+def trusted(path, directory=False, root_uid=0):
     info = path.lstat()
     valid_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-    if not valid_type or info.st_uid != 0 or info.st_mode & 0o022:
+    if not valid_type or info.st_uid != root_uid or info.st_mode & 0o022:
         raise RuntimeError('Unsafe root-owned installation path: ' + str(path))
 
 
-def artifact():
+def artifact(profile=None):
     # Validate parents too: an unprivileged rename must not replace the trusted pin.
     for path in (Path('/opt'), BASE, BASE / 'releases'):
         trusted(path, True)
     trusted(BASE / 'release.json')
     release = json.loads((BASE / 'release.json').read_text())
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', release['release']):
+    if release.get('channel') == 'edge':
+        commit = release.get('source_commit', '')
+        if (not isinstance(commit, str) or re.fullmatch(r'[0-9a-f]{40}', commit) is None
+                or release['release'] != 'edge-' + commit
+                or release.get('development_only') is not True):
+            raise RuntimeError('Invalid immutable development edge metadata')
+        if profile is None and Path('/etc/rockos/profile').exists():
+            trusted(Path('/etc/rockos/profile'))
+            profile = Path('/etc/rockos/profile').read_text().strip()
+        if profile == 'standalone-production':
+            raise RuntimeError('Experimental edge artifacts are forbidden in standalone-production')
+    elif not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', release['release']):
         raise RuntimeError('Invalid release identifier')
     digest = release['html_sha256']
     if not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -224,6 +237,24 @@ def start(root):
         raise
 
 
+def camera_configuration(root_uid=0):
+    payload = Path(INSIDE)
+    if not os.path.lexists(payload / 'camera.json'):
+        if os.path.lexists(payload / 'camera-helper'):
+            raise RuntimeError('Incomplete selected camera metadata')
+        return None, None
+    if not os.statvfs(payload).f_flag & os.ST_RDONLY:
+        raise RuntimeError('Selected camera payload must be read-only')
+    trusted(payload, True, root_uid=root_uid)
+    helper = payload / 'camera-helper'
+    trusted(helper, root_uid=root_uid)
+    loader = importlib.machinery.SourceFileLoader('rockos_camera', str(helper))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module, module.snapshot(payload, root_uid=root_uid)
+
+
 def browser():
     if not os.statvfs('/sys').f_flag & os.ST_RDONLY:
         raise RuntimeError('Compositor sysfs is not read-only')
@@ -255,6 +286,12 @@ def browser():
         'LIBGL_ALWAYS_SOFTWARE': '1',
     }.items():
         args += ['--setenv', key, value]
+    camera, selected = camera_configuration()
+    if selected is not None:
+        # bwrap canonicalizes bind sources. Check physical identity here, then
+        # the exact bound inode and QUERYCAP again inside before Chromium runs.
+        camera.revalidate(selected)
+        args += ['--dev-bind', selected['node'], selected['node']]
     args += ['--chdir', '/home/kiosk', '--', '/usr/bin/python3', INSIDE + '/launcher', '_verify_exec']
     os.execv(args[0], args)
 
@@ -270,10 +307,22 @@ def verify_exec():
         else:
             sock.close()
             raise RuntimeError('Internet socket creation was not denied')
-    for path in ('/run/seatd.sock', '/run/dbus/system_bus_socket', '/dev/dri',
-                 '/dev/input', '/sys', '/root', '/media', '/mnt', '/etc/shadow'):
+    for path in ('/run/seatd.sock', '/run/dbus/system_bus_socket', '/run/udev',
+                 '/dev/dri', '/dev/input', '/dev/snd', '/sys', '/root', '/media', '/mnt', '/etc/shadow'):
         if Path(path).exists():
             raise RuntimeError('Forbidden host surface visible: ' + path)
+    # bwrap maps host root to the namespace's overflow UID. Ownership was
+    # checked as host UID 0 before binding; compare to the same immutable /usr
+    # owner here instead of mistaking the mapped UID for an untrusted payload.
+    if not os.statvfs('/usr').f_flag & os.ST_RDONLY:
+        raise RuntimeError('Immutable runtime reference is writable')
+    camera, selected = camera_configuration(root_uid=Path('/usr').stat().st_uid)
+    allowed = {Path(selected['node']).name} if selected is not None else set()
+    visible = {path.name for path in Path('/dev').iterdir()
+               if re.match(r'(video|media|v4l-subdev|radio|vbi|swradio|snd|audio|dsp)', path.name)}
+    if visible != allowed:
+        raise RuntimeError('Unexpected camera or microphone device surface')
+    camera_report = camera.boundary(selected) if camera is not None else {'enabled': False}
     try:
         Path('/usr/rockos-write-probe').touch()
     except OSError as error:
@@ -298,6 +347,7 @@ def verify_exec():
     report = {'network_socket_denied': True, 'host_surfaces_hidden': True,
               'runtime_read_only': True, 'no_new_privileges': True,
               'kernel_tunables_write_denied': True,
+              'camera': camera_report,
               'html_sha256': hashlib.sha256(Path(INSIDE + '/entropylab.html').read_bytes()).hexdigest()}
     Path('/home/kiosk/confinement.json').write_text(json.dumps(report))
     args = ['/usr/bin/chromium', '--ozone-platform=wayland', '--disable-gpu',

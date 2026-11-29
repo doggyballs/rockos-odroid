@@ -1,0 +1,13 @@
+{
+  "channel": "edge",
+  "release": "edge-5edc4398bc421b762c7de73c2a9a232abba4b62c",
+  "source_commit": "5edc4398bc421b762c7de73c2a9a232abba4b62c",
+  "artifact_repository": "https://github.com/OogaBoogaX/entropylab",
+  "artifact_url": "https://raw.githubusercontent.com/OogaBoogaX/entropylab/5edc4398bc421b762c7de73c2a9a232abba4b62c/entropylab.html",
+  "html_sha256": "f186a4de354d8ee1c67e21b587890267bee2657fe4e4bddebb3f5f3240767499",
+  "html_bytes": 8517311,
+  "development_only": true,
+  "provenance": "Unchanged HTML selected from this immutable upstream repository snapshot; source-to-artifact build relationship not independently reproduced",
+  "signature_acceptance": "Not a signed release approval; production signer policy unchanged",
+  "qualification": "Experimental public-data camera trial; not approved for real secrets"
+}

@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""RAM-only ARM64 v4l2loopback producer; never installed in a RockOS image.
+
+Uses real V4L2 write()/read(), not Chromium's fake camera. The runner pins the
+public P5 QR identity. Preflight closes capture before publishing camera-ready;
+the sole output descriptor stays open, fixing the real capture format.
+"""
+import fcntl
+import hashlib
+import json
+import signal
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+import threading
+import time
+
+ROOT = Path('/run/rockos-qualification')
+YUYV = int.from_bytes(b'YUYV', 'little')
+NODE = Path('/dev/video0')
+WIDTH, HEIGHT, FPS = 640, 480, 12
+LAYOUT = (WIDTH, HEIGHT, YUYV, 1, WIDTH * 2, WIDTH * HEIGHT * 2)
+
+
+def ioctl(fd, number, data, direction=3):
+    data = bytearray(data)
+    try:
+        fcntl.ioctl(fd, (direction << 30) | (len(data) << 16) | (ord('V') << 8) | number, data, True)
+    except OSError as error:
+        record('ioctl-failed', number=number, size=len(data), errno=error.errno)
+        raise
+    return data
+
+
+def capability(fd, kind):
+    data = ioctl(fd, 0, bytes(104), 2)
+    if data[:16].split(b'\0', 1)[0] != b'v4l2 loopback':
+        raise RuntimeError('not v4l2loopback')
+    caps, device_caps = struct.unpack_from('<II', data, 84)
+    caps = device_caps if caps & 0x80000000 else caps
+    # Check I/O capabilities; the V4L2 core also adds EXT_PIX_FORMAT metadata.
+    # exclusive_caps=1: output-only initially, capture-only after first write.
+    if caps & 0x05000003 != 0x05000000 | kind:
+        record('capability-mismatch', capabilities=caps, expected=0x05000000 | kind)
+        raise RuntimeError('unexpected exclusive V4L2 capabilities')
+
+
+def open_node():
+    fd = os.open(NODE, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISCHR(info.st_mode) or info.st_rdev != os.makedev(81, 0):
+            raise RuntimeError('unexpected loopback device')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def pixel_format(fd, kind, source=None):
+    # v4l2_format has an eight-byte aligned union on ARM64.
+    data = bytearray(208)
+    struct.pack_into('<I', data, 0, kind)
+    if source is not None:
+        data[8:] = source[8:]
+    return ioctl(fd, 5 if source is not None else 4, data)
+
+
+def dimensions(fmt):
+    layout = struct.unpack_from('<6I', fmt, 8)
+    if layout != LAYOUT:
+        raise RuntimeError('expected 640x480 progressive packed YUYV')
+    return layout
+
+
+def configure_output(fd):
+    capability(fd, 2)
+    fmt = bytearray(208)
+    # V4L2_FIELD_NONE and SMPTE170M: neutral chroma, limited-range luma.
+    struct.pack_into('<7I', fmt, 8, *LAYOUT, 1)
+    fmt = pixel_format(fd, 2, fmt)
+    dimensions(fmt)
+    parameters = bytearray(204)
+    struct.pack_into('<I', parameters, 0, 2)
+    struct.pack_into('<II', parameters, 12, 1, FPS)
+    parameters = ioctl(fd, 22, parameters)  # VIDIOC_S_PARM.
+    if struct.unpack_from('<II', parameters, 12) != (1, FPS):
+        raise RuntimeError('unexpected output frame interval')
+    return fmt
+
+
+def capture_mode(fd):
+    capability(fd, 1)
+    dimensions(pixel_format(fd, 1))
+    formats = bytearray(64)
+    struct.pack_into('<II', formats, 0, 0, 1)
+    formats = ioctl(fd, 2, formats)  # VIDIOC_ENUM_FMT.
+    if struct.unpack_from('<I', formats, 44)[0] != YUYV:
+        raise RuntimeError('unexpected capture pixel format')
+    sizes = bytearray(44)
+    struct.pack_into('<II', sizes, 0, 0, YUYV)
+    sizes = ioctl(fd, 74, sizes)  # VIDIOC_ENUM_FRAMESIZES.
+    if struct.unpack_from('<3I', sizes, 8) != (1, WIDTH, HEIGHT):
+        raise RuntimeError('capture does not expose discrete 640x480')
+    intervals = bytearray(52)
+    struct.pack_into('<4I', intervals, 0, 0, YUYV, WIDTH, HEIGHT)
+    intervals = ioctl(fd, 75, intervals)  # VIDIOC_ENUM_FRAMEINTERVALS.
+    if struct.unpack_from('<3I', intervals, 16) != (1, 1, FPS):
+        raise RuntimeError('capture does not expose discrete 12fps')
+
+
+def read_pgm(path):
+    raw = path.read_bytes()
+    # Deliberately canonical P5, no comments/metadata or unbounded parser.
+    magic, geometry, maximum, pixels = raw.split(b'\n', 3)
+    width, height = map(int, geometry.split())
+    if not (magic == b'P5' and maximum == b'255' and width == height
+            and 21 <= width <= 1024 and len(pixels) == width * height
+            and set(pixels) <= {0, 255}):
+        raise RuntimeError('expected bounded public monochrome QR PGM')
+    return width, pixels
+
+
+def frame(fmt, qr):
+    width, height, _, _, stride, size = dimensions(fmt)
+    side, pixels = qr
+    scale = min(width - 32, height - 32) // side
+    if scale < 1:
+        raise RuntimeError('QR exceeds capture dimensions')
+    edge = side * scale
+    left, top = (width - edge) // 2, (height - edge) // 2
+    data = bytearray(b'\xeb\x80' * (size // 2))
+    for y in range(edge):
+        source = (y // scale) * side
+        destination = (top + y) * stride + left * 2
+        for x in range(edge):
+            data[destination + x * 2] = 235 if pixels[source + x // scale] else 16
+    return bytes(data)
+
+
+def preview_frames(fmt):
+    """Moving public square makes live preview observable before QR decode."""
+    width, height, _, _, stride, size = dimensions(fmt)
+    result = []
+    edge = min(width, height) // 4
+    for left in (width // 4, width * 3 // 4 - edge):
+        data = bytearray(b'\xeb\x80' * (size // 2))
+        for y in range(height // 2 - edge // 2, height // 2 + edge // 2):
+            start = y * stride + left * 2
+            data[start:start + edge * 2] = b'\x10\x80' * edge
+        result.append(bytes(data))
+    return result
+
+
+def record(event, **values):
+    print('CAMERA VM ' + json.dumps({'event': event, **values}, separators=(',', ':')), flush=True)
+
+
+def failure(event, error):
+    trace, locations = error.__traceback__, []
+    while trace is not None and len(locations) < 8:
+        locations.append(trace.tb_lineno)
+        trace = trace.tb_next
+    record(event, error_type=type(error).__name__,
+           errno=getattr(error, 'errno', None), lines=locations)
+
+
+def main():
+    if (os.geteuid() != 0 or os.uname().machine != 'aarch64'
+            or struct.calcsize('P') != 8 or sys.byteorder != 'little'):
+        raise RuntimeError('ARM64 root fixture only')
+    qr = read_pgm(ROOT / 'public-qr.pgm')
+    if sorted(Path('/dev').glob('video[0-9]*')) != [NODE]:
+        raise RuntimeError('expected only /dev/video0')
+    ready = ROOT / 'camera-ready'
+    progress = ROOT / 'camera-progress.json'
+    temporary = ROOT / '.camera-progress.json.tmp'
+    qr_visible = ROOT / 'qr-visible'
+    ready.unlink(missing_ok=True)
+    progress.unlink(missing_ok=True)
+    stop = threading.Event()
+    handlers = {number: signal.signal(number, lambda *_: stop.set())
+                for number in (signal.SIGTERM, signal.SIGINT)}
+    state = {'frames': 0, 'error': None, 'preflight': True}
+    out = None
+    producer = None
+    try:
+        out = open_node()
+        fmt = configure_output(out)
+        qr_pixels = frame(fmt, qr)
+        previews = preview_frames(fmt)
+        period = 1 / FPS
+        record('format', width=WIDTH, height=HEIGHT, fourcc='YUYV', fps=FPS)
+
+        def produce():
+            try:
+                while not stop.is_set():
+                    started = time.monotonic()
+                    enabled = state['preflight'] or qr_visible.exists()
+                    pixels = qr_pixels if enabled else previews[(state['frames'] // FPS) % 2]
+                    # Each driver write publishes one frame. A short write is
+                    # fatal: writing the remainder would publish a corrupt frame.
+                    if os.write(out, pixels) != len(pixels):
+                        raise RuntimeError('short V4L2 output frame')
+                    state['frames'] += 1
+                    # No catch-up bursts or per-frame pixel reconstruction.
+                    stop.wait(max(0, period - (time.monotonic() - started)))
+            except Exception as error:
+                state['error'] = error
+                stop.set()
+                failure('producer-failed', error)
+
+        def wait_frames(count, deadline):
+            while state['frames'] < count and not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('output frame deadline expired')
+                stop.wait(min(remaining, 0.05))
+            return not stop.is_set()
+
+        def publish_progress():
+            temporary.write_text(json.dumps({'output_frames': state['frames']}))
+            temporary.replace(progress)
+
+        producer = threading.Thread(target=produce, daemon=True)
+        producer.start()
+        deadline = time.monotonic() + 30
+        if not wait_frames(3, deadline):
+            return
+        cap = open_node()
+        try:
+            capture_mode(cap)
+            received = None
+            captures = 0
+            while not stop.is_set() and time.monotonic() < deadline and captures < 30:
+                try:
+                    received = os.read(cap, len(qr_pixels))
+                except BlockingIOError:
+                    stop.wait(0.02)
+                    continue
+                captures += 1
+                if len(received) != len(qr_pixels):
+                    raise RuntimeError('short V4L2 capture frame')
+                if received == qr_pixels:
+                    break
+            if stop.is_set():
+                return
+            if received != qr_pixels:
+                raise RuntimeError('real capture did not return QR pixels')
+        finally:
+            # Release the capture stream token completely before Chromium opens.
+            # Only the original output descriptor survives the preflight.
+            os.close(cap)
+        record('loopback-preflight', capture=str(NODE), output=str(NODE),
+               captured_bytes=len(received), captured_sha256=hashlib.sha256(received).hexdigest())
+        state['preflight'] = False
+        # Replace preflight QR in both default loopback buffers before readiness,
+        # unless the explicit qr-visible input already requests it.
+        if not wait_frames(state['frames'] + 3, deadline):
+            return
+        publish_progress()
+        ready.write_text('real-v4l2-loopback\n')
+        deadline = time.monotonic() + 1800
+        while not stop.is_set() and time.monotonic() < deadline:
+            publish_progress()
+            stop.wait(1)
+    finally:
+        stop.set()
+        try:
+            if producer is not None:
+                producer.join(timeout=2)
+                if producer.is_alive():
+                    raise RuntimeError('producer did not stop')
+            # Check after joining too: failures during final write must not turn
+            # into a successful shutdown merely because the main loop ended.
+            if state['error'] is not None:
+                raise RuntimeError('producer stopped') from state['error']
+        finally:
+            try:
+                if out is not None:
+                    os.close(out)
+            finally:
+                ready.unlink(missing_ok=True)
+                temporary.unlink(missing_ok=True)
+                for number, handler in handlers.items():
+                    signal.signal(number, handler)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        failure('fixture-failed', error)
+        sys.exit(1)

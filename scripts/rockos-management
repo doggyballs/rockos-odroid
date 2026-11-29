@@ -27,7 +27,6 @@ SESSION = 'rockos-kiosk-session.service'
 SEAT = 'rockos-kiosk-seat.service'
 MANAGEMENT = 'rockos-management.service'
 CONSOLE = ROOT / 'console-visible'
-PIN = 'bdf048ebbf9286a3b18998f28e1cccef1f9f9a0284a880c1864875f903adeb8d'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'HOME': '/'}
 ACTIONS = ('status', 'camera', 'qualify', 'qualify-crash', 'qualify-power', 'restart', 'stop', 'crash')
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -79,7 +78,10 @@ def identity():
                        {'schema_version': 1, 'environment': 'vm', 'interface': 'eth0'}))
     require(capped('/etc/rockos/profile', 128).strip() == b'standalone-development')
     runtime = json.loads(capped('/usr/share/rockos/runtime-manifest.json'))
-    require(runtime['profile'] == 'standalone-development' and runtime['application_measured_sha256'] == PIN)
+    pin = runtime['application'].get('html_sha256', '')
+    require(runtime['profile'] == 'standalone-development'
+            and re.fullmatch(r'[0-9a-f]{64}', pin) is not None
+            and runtime['application_measured_sha256'] == pin)
     entries = json.loads(call(['findmnt', '--json', '--target', '/', '--output', 'TARGET,FSTYPE,SOURCE,OPTIONS']))['filesystems']
     require(len(entries) == 1 and entries[0]['target'] == '/' and entries[0]['fstype'] == 'ext4'
             and 'ro' in entries[0]['options'].split(','))
