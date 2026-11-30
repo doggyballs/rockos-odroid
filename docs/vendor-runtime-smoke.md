@@ -2716,3 +2716,34 @@ Bounds and remaining items:
 - **Next step:** Proceed to Step 3 (boot dev SD card, stream clean air-gapped
   M6 production candidate `rockos-m1s-production-v1-rc1-20261129.img` to
   `/dev/mmcblk0`, remove SD, and complete native air-gapped M6 sign-off).
+
+### Native M6 (`v1-rc1`) air-gapped eMMC production sign-off — 2026-11-29
+
+- **SD escape-hatch override PASS:** Operator powered off, re-inserted the
+  dev-shell SD card, and powered on. Verified over SSH that the ODROID booted
+  cleanly from `/dev/mmcblk1p2` (`SD`, `boot_id = c716ff46-2341-4813-a479-6e4aec1b38fc`,
+  UUID `38c6b93f-aff6-4c68-b8d8-40c590469b9e`) overriding RockOS on eMMC, with
+  `/dev/mmcblk0` unmounted.
+- **Streamed M6 `v1-rc1` eMMC write + readback PASS:** Verified local SHA-256
+  (`5ff5bf69cdceba0d92a750deec9ccbc67f5d6f96893e375660f1253de0899b89`) and
+  `[32KiB..3MiB)` SPL/U-Boot prefix (`7a5c1cd0f556a26097f4fc737529e84e1b38c3806152aa6a5a2626941b790263`),
+  streamed `artifacts/m6-production-20261129/rockos-m1s-production-v1-rc1-20261129.img`
+  (`2,298,478,592` bytes) to `/dev/mmcblk0` via `scripts/rockos-install-emmc`,
+  and verified full byte-for-byte readback + SPL/U-Boot prefix readback after
+  `fsync` + `BLKFLSBUF`.
+- **Native air-gapped eMMC cold-boot sign-off PASS:** Operator removed the SD
+  card (leaving USB camera unplugged and USB keyboard attached) and cold-booted
+  directly from onboard eMMC:
+  - **LAN dark check (observed from workstation):** ICMP ping to `192.168.1.252`
+    returned 100% packet loss (`3 transmitted, 0 received`), SSH port 22 timed
+    out, and `ip neigh show 192.168.1.252` transitioned `DELAY` → `PROBE` →
+    `FAILED` (no Layer 2 ARP response).
+  - **Operator hardware verification:** Clean EntropyLab boot splash (no Linux
+    penguins), booted directly into EntropyLab with no camera attached, touch +
+    USB keyboard + public test vector worked with no issues, and power-cycling
+    returned to a completely fresh warning screen with zero leftover state.
+- **Remaining V1 closure:** Wait for upstream EntropyLab PRs `#1564` (OSK) and
+  `#1565` (QR text-scan blur fix) to merge and a new signed release (resolving
+  `D14`) to be published, update `config/entropylab-release.json`, rebuild the
+  final V1 production image, re-verify via `verify-production-image` and
+  `rockos-install verify --advanced`, and publish final V1 release artifacts.
