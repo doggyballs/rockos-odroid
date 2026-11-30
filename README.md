@@ -1,440 +1,162 @@
 # RockOS ODROID
 
-Air-gapped EntropyLab appliance for **ODROID-M1S Lite 2GB (RK3566, 32GB eMMC)** with the **Waveshare 7inch HDMI LCD (C)** (1024×600 HDMI + USB capacitive touch).
+RockOS is a minimal Linux operating system that runs EntropyLab on an air-gapped Hardkernel ODROID-M1S Lite single-board computer. It turns fixed low-cost hardware into a dedicated offline appliance for Bitcoin entropy generation, key derivation, address inspection, and PSBT verification.
 
-**Status (2026-11-28):** Independent RockOS SD boot is working natively on the ODROID-M1S Lite with the minimal `5.10.198-rockos-trim3` kernel (no Wi-Fi/BT code), pinned Debian trixie ARM64 rootfs, sandboxed Chromium kiosk, Waveshare HDMI + reboot-stable USB touch, USB keyboard hotplug, EntropyLab boot splash, forced-crash cleanup, single-cycle power-loss recovery, and native USB UVC camera capture + public PSBT v1 QR inspection. Current focus is shipping **V1** via the [V1 Shipping Roadmap](PLAN.md#v1-shipping-roadmap--fast-dev-workflow-2026-11-28): fast Ethernet/SSH + PiKVM dev loop, graceful camera-absent startup, eMMC installation alongside SD boot, the [companion installation CLI](docs/installer-cli.md), and the upstream EntropyLab touchscreen keyboard PR (`osk-v1-durable`). Vu8S and hardware-backed eMMC verified boot are deferred to Post-V1. Never use real wallet secrets on development builds.
+The system boots from either a microSD card or the onboard 32 GB eMMC into a locked-down Wayland display server and a sandboxed Chromium kiosk. Development is at the V1 release candidate stage on physical ODROID-M1S Lite hardware. Do not use development builds with real wallet secrets.
 
-## Start here
+## Hardware target
 
-- [Development plan and V1 roadmap](PLAN.md): active V1 milestones (`M1`–`M6`), decision register, and task ledger.
-- [Agent contract](AGENTS.md): home-LAN fast dev workflow, dev vs. production separation, and safety rules.
-- [Companion installation CLI spec](docs/installer-cli.md): V1 `rockos-install` design for verified SD/eMMC installation (normal + advanced hash/signature inspection).
-- [eMMC installation & recovery](docs/emmc-install.md): single-image SD/eMMC boot architecture, UMS/on-board install steps, and escape hatches.
-- [Application provenance contract](docs/application-provenance.md): unchanged-upstream EntropyLab rule and verification boundaries.
-- [Release verification](docs/release-verification.md): pinned EntropyLab artifact fetch and signature verification workflow.
-- [HDMI display baseline](docs/hdmi-display.md): Waveshare 7inch HDMI LCD (C) hardware, WS170120 touch driver fix, persistence, and rollback.
-- [Native runtime evidence](docs/vendor-runtime-smoke.md): observed hardware trials, camera/QR pass, kernel trims, and remaining V1 checks.
-- [Development launcher & standalone startup](docs/development-launcher.md): vendor-Ubuntu `rockos-dev` launcher and standalone Debian PID-1 kiosk architecture.
+- Hardkernel ODROID-M1S Lite with a Rockchip RK3566 processor, 2 GB LPDDR4 RAM, and 32 GB onboard eMMC storage.
+- Waveshare 7inch HDMI LCD C display at 1024x600 resolution with a Waveshare WS170120 USB capacitive touch controller, USB ID `0eef:0005`.
+- Optional USB keyboard for text input alongside the touchscreen keyboard.
+- Optional USB UVC camera, such as the Waveshare OV5640 USB Camera B with USB ID `1bcf:c001`, for scanning QR codes.
 
-The acquisition script verifies and stages the upstream self-contained HTML on the workstation. This command does not install a browser, change board startup, or flash storage:
+## How it works with EntropyLab
+
+EntropyLab distributes its application as a single self-contained `entropylab.html` file with embedded WebAssembly and JavaScript. RockOS treats that upstream file as immutable.
+
+1. The build scripts or the `scripts/rockos-install` utility download a pinned EntropyLab release or commit and check its SHA-256 hash and detached GnuPG signature.
+2. RockOS packages the unmodified `entropylab.html` file into the root filesystem alongside a separate `/etc/rockos/entropylab.sha256` manifest. RockOS never patches or modifies the application, and it never injects scripts or styles.
+3. During boot, the Linux initramfs displays the EntropyLab splash screen and the packaged version or commit identifier, then mounts the ext4 root filesystem read-only.
+4. Before the display session starts, `rockos-kiosk-prepare.service` hashes `/usr/share/rockos/entropylab/current/entropylab.html` and compares it to `/etc/rockos/entropylab.sha256`. If the digest does not match, startup stops and does not launch the browser.
+5. When verification passes, the unprivileged `rockos` user starts the Cage Wayland compositor and opens the local `entropylab.html` file in Chromium with the `?osk=1` on-screen keyboard parameter enabled.
+
+## Benefits of this air-gapped architecture
+
+- **No wireless hardware or radio drivers.** The ODROID-M1S Lite board has no Wi-Fi or Bluetooth chips. The RockOS `5.10.198-rockos-trim3` kernel compiles with `CONFIG_WLAN=n`, `CONFIG_WIRELESS=n`, `CONFIG_BT=n`, and `CONFIG_RFKILL=n`, and removes unused storage, media capture, joystick, and network drivers.
+- **No network access in production.** Production images disable Ethernet and ship without SSH servers, network daemons, login shells, or user credentials. The Chromium kiosk runs inside an unshared network namespace that contains only the local loopback interface.
+- **Read-only system storage.** The initramfs verifies the partition UUID on the active microSD or onboard eMMC device and mounts the root filesystem with `ro,noload`. Application activity cannot modify the operating system or the packaged `entropylab.html` file.
+- **RAM-only session state.** The browser profile, cache, downloads, and temporary directories live on bounded `tmpfs` mounts in RAM. Swap and core dumps are disabled, and `systemd-journald` sets `Storage=none` in production. Tapping End Session or removing power clears runtime state without writing session files to non-volatile storage.
+- **Optical air-gap transfers.** The appliance reads inputs such as unsigned PSBTs by scanning QR codes through an optional USB UVC camera and exports outputs by displaying QR codes on the Waveshare display. You do not need to move USB flash drives between an online computer and the offline appliance.
+
+## Getting started
+
+Use `scripts/rockos-install` on a Linux workstation with Python 3.11 or newer to inspect releases, verify hashes and signatures, customize the packaged EntropyLab version, and flash media.
+
+### 1. Inspect and verify a RockOS image
+
+Run the interactive wizard or list configured pins and available upstream EntropyLab releases:
 
 ```sh
-python3 scripts/fetch_entropylab.py --gpg required
+scripts/rockos-install
+scripts/rockos-install list --remote
 ```
 
-Requirements: Python 3 and GnuPG; internet access for the initial fetch. Downloads stay in ignored artifacts/. Signatures checked against keys obtained from the same release do not independently authenticate the publishers. See verification documentation for trust limits.
-
-## Companion installation CLI (`rockos-install`)
-
-Use [scripts/rockos-install](scripts/rockos-install) (see [docs/installer-cli.md](docs/installer-cli.md)) to inspect configured EntropyLab pins and local images, verify hashes and detached GPG signatures (normal or `--advanced` view with copyable standalone `sha256sum`/`gpg` commands), list candidate removable USB targets, and perform guarded SD/UMS flashing with byte-for-byte readback via `scripts/flash-sd`:
+Verify a downloaded or locally built RockOS image before flashing:
 
 ```sh
-scripts/rockos-install list
-scripts/rockos-install verify --image artifacts/dev-shell-20261128/rockos-m1s-dev-shell-20261128.img --advanced
+scripts/rockos-install verify \
+  --image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --advanced
+```
+
+The `--advanced` flag prints every expected digest, GnuPG key fingerprint, trust boundary note, and standalone `sha256sum` and `gpg` commands you can run on your own.
+
+### 2. Prepare an image with a specific EntropyLab version
+
+To test the latest upstream `rock` branch commit, a specific commit hash, or your own locally built `entropylab.html` file, repack an existing verified RockOS base image without rebuilding the operating system:
+
+```sh
+# Latest commit from the upstream rock branch
+scripts/rockos-install prepare \
+  --base-image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --edge \
+  --output artifacts/rockos-m1s-edge.img
+
+# Specific immutable commit SHA
+scripts/rockos-install prepare \
+  --base-image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --commit 0e8c0297 \
+  --output artifacts/rockos-m1s-commit.img
+
+# Local entropylab.html build
+scripts/rockos-install prepare \
+  --base-image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --html /path/to/entropylab.html \
+  --output artifacts/rockos-m1s-local.img
+```
+
+The repacker leaves the bootloader, partition table, kernel, and `/boot` partition untouched. It updates only the application payload in partition 2 with `debugfs`, runs `e2fsck -fn`, and writes a `.img.json` manifest and `.img.sha256` file.
+
+### 3. Flash a microSD card
+
+Insert a microSD card into your workstation, list candidate removable USB block devices, run a read-only preflight check, and flash with full byte-for-byte readback verification:
+
+```sh
 scripts/rockos-install devices
-sudo scripts/rockos-install flash --image <image.img> --device /dev/sdX --write
+
+# Dry-run preflight check
+scripts/rockos-install flash \
+  --image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --device /dev/sdX
+
+# Destructive write with full readback check
+sudo scripts/rockos-install flash \
+  --image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --device /dev/sdX \
+  --write
 ```
 
-## Fast home-LAN development (`--dev-shell` + `rockos-dev-sync`)
+Insert the microSD card into the ODROID-M1S Lite. Connect the Waveshare display and the USB touch cable, then apply power. The board boots from microSD ahead of onboard eMMC.
 
-For rapid development on a trusted home LAN without repeated SD card swaps, build a development image with `scripts/prepare-management-payload --dev-shell --host-key artifacts/dev-ssh-hostkey.dropbear` (never present in production images). Once booted, push updated scripts, camera policy, or test EntropyLab HTML directly over Ethernet:
+### 4. Install to onboard eMMC
+
+The same RockOS image boots from either microSD or onboard eMMC. You can install to the 32 GB onboard eMMC in two ways:
 
 ```sh
-scripts/rockos-dev-sync --host 192.168.1.252 --scripts --camera-policy config/camera-trial.json --restart
+# Boot the ODROID-M1S Lite eMMC-to-UMS recovery microSD card and flash over USB-OTG
+sudo scripts/rockos-install emmc \
+  --method ums \
+  --image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --device /dev/sdX \
+  --write
+
+# Stream over Ethernet while booted from a RockOS development microSD card
+scripts/rockos-install emmc \
+  --method ethernet \
+  --image artifacts/v1-rc1-20261129/rockos-m1s-production-v1-rc1-20261129.img \
+  --host 192.168.1.252 \
+  --write \
+  --confirm-emmc-wipe
 ```
 
-## Build the Debian runtime
+After the write and readback check finish, power off the board and remove the microSD card. Power on the board to boot RockOS from onboard eMMC. See [docs/emmc-install.md](docs/emmc-install.md) for backup and recovery details.
 
-The default `runtime` profile produces a runtime tar for qualification under
-the existing `rockos-chromium` host launcher. The explicit standalone profiles
-add PID-1 startup and filesystem policy. **None is a complete bootable disk
-image or a production-qualified OS.** Building never installs anything on
-the board, enables its services, or flashes storage.
+### 5. Build an image from source
 
-Build-host prerequisites: Python 3.11+, mmdebstrap, arch-test, QEMU ARM64
-binfmt emulation, uidmap/subordinate UID support, and Debian archive keys.
-The qualified host is Ubuntu 24.04 with mmdebstrap 1.4.3. The builder checks
-the exact bootstrap version and archive-keyring digest in
-`config/debian-runtime.json`; changes require an explicit reviewed pin update.
-Keep the Buildroot cross-compiler separate: it is not used for this
-binary-package-based runtime build.
+To build a RockOS image on an Ubuntu 24.04 workstation with `mmdebstrap`, `qemu-user-static`, `arch-test`, `e2fsprogs`, and `python3-pil`:
 
 ```sh
-scripts/build-debian-runtime build \
-  --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/debian-runtime/rockos-trixie-arm64-20261029.tar
-```
+# 1. Fetch and verify the pinned upstream EntropyLab HTML artifact
+python3 scripts/fetch_entropylab.py --gpg required
 
-Default mode is rootless `unshare`; `--mode root` is available for a separately
-authorized privileged build. The fixed Debian and Debian-security snapshot
-URLs retain APT signature/hash verification. Only historical repository
-expiry checking is disabled. No Recommends are installed. The original HTML
-is verified before staging, inside the build hook, and again in the output.
-Existing output is never overwritten; failed builds do not publish a tar.
-
-The tar includes `usr/share/rockos/runtime-manifest.json` with binary/source
-package versions, build-input hashes, tool versions and ARM64 execution
-results. Third-party documentation/licenses are retained. This manifest is
-not a complete SBOM/corresponding-source release, and no byte-reproducibility
-claim follows from one build. Bounded native display, chooser, sandbox and
-lifecycle smoke and the exact-stack physical input checklist passed.
-Full workflow and sustained resource/latency acceptance remain open.
-See [native runtime evidence](docs/vendor-runtime-smoke.md) for measured
-versions, hashes and remaining gates.
-
-### Standalone userspace candidates
-
-```sh
-scripts/build-debian-runtime build \
-  --profile standalone-development \
-  --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-development-20261031-browser-bind.tar
+# 2. Build the pinned Debian trixie ARM64 userspace archive
 scripts/build-debian-runtime build \
   --profile standalone-production \
   --html artifacts/entropylab/v1.0.0/entropylab.html \
-  --output artifacts/standalone-production-20261031-browser-bind.tar
-```
+  --output artifacts/standalone-production.tar
 
-Both profiles package a locked kiosk account, static startup/broker/session
-units, explicit init/udev/module/display/BPF dependencies, read-only-root
-preflight and bounded volatile mounts. The root-owned `/opt/rockos-session`
-bind destination is created at build time, not on the read-only booted root.
-Failure status reports sanitized manager result/exit codes without journal or
-browser contents. Development retains a RAM-only journal;
-production disables journal storage. Neither provides a login, SSH service,
-host networking setup or removable-media interface. Profile names do not
-certify production safety.
-
-The manifest records installed policy hashes, masked/enabled units and the
-external boot inputs still required: coherent kernel/modules, DTB/firmware,
-bootloader, image-specific initramfs and fresh filesystem identifiers.
-See [standalone startup](docs/development-launcher.md#standalone-debian-startup)
-for policy and native acceptance gates. Do not extract these over the working
-Ubuntu installation or flash the tar as a disk image.
-
-### Complete experimental SD image
-
-`scripts/build-sd-image` now assembles a **complete, native-boot-unqualified
-development disk image**, not just a userspace tar. It never opens a block
-device. Run through fakeroot, not sudo:
-
-```sh
+# 3. Assemble the bootable microSD and onboard eMMC disk image
 fakeroot -- python3 scripts/build-sd-image \
-  --inputs artifacts/sd-vendor-inputs \
-  --output artifacts/rockos-m1s-development-sd-20261031-browser-bind.img
+  --manifest config/sd-inputs-production-v1.json \
+  --inputs artifacts/sd-inputs-production-v1 \
+  --output artifacts/rockos-m1s-production.img
+
+# 4. Run static and ARM64 QEMU air-gap verification
+scripts/verify-production-image \
+  --image artifacts/rockos-m1s-production.img \
+  --boot-vm
 ```
 
-The input directory must contain the exact files/hashes in
-`config/sd-inputs.json`: standalone-development userspace, public working-board
-kernel/modules/DTB capture, static ARM64 BusyBox and the historical eMMC prefix.
-Captured inputs are local qualification material, not a published firmware
-release or a full recovery backup. Existing output is refused. Each build gets
-fresh filesystem UUIDs and a new MBR disk ID; byte reproducibility is not claimed.
+For local iteration over a trusted home LAN, pass `--profile standalone-development` when building the runtime and attach an authorized SSH key with `scripts/prepare-management-payload --dev-shell` and `scripts/build-sd-management`. You can then push script or HTML updates over Ethernet with `scripts/rockos-dev-sync` without swapping microSD cards.
 
-For a separate kernel experiment, `--manifest PATH` selects an alternative
-input manifest with an explicit `kernel_release` and hash-pinned kernel/module
-bundle. The bundle must contain that release only, including matching HID
-modules; the userspace tar must not embed another module tree. Keep the default
-manifest and accepted image as rollback. The conservative first-pass fragment
-and build recipe are recorded under
-[P44-K01](docs/vendor-runtime-smoke.md#first-conservative-kernel-experiment-p44-k01).
-The [second-pass driver reduction](docs/vendor-runtime-smoke.md#second-targeted-kernel-reduction-p44-k02--2026-11-07)
-layers `config/kernel-trim2.config` after the first fragment and uses its own
-release/module bundle; the accepted first-pass image remains rollback.
-The [final broad driver trim](docs/vendor-runtime-smoke.md#final-focused-driver-trim-p44-k03--2026-11-08)
-adds `config/kernel-trim3.config` after both earlier fragments. It removes unused
-RDMA/remote-NVMe, discrete storage-controller, SoC capture and joystick families;
-USB storage/UAS, local NVMe, UVC, HDMI/input, IIO/ADCs and confinement remain.
-Trim3 passed the bounded native boot/PSBT/diagnostic trial; trim2 remains rollback.
-Broad driver trimming is complete for now, not production qualification.
+## Documentation
 
-Prototype SD builds now include a Linux-stage EntropyLab splash
-(`scripts/rockos-splash`, `config/splash/`), staged only in RAM by the initramfs.
-The existing logo is centered on black at 1024×600, with “EntropyLab” above
-and a smaller application-version label below. `scripts/splash.py` composes the
-lettering at image-build time using host-only Pillow and DejaVu Sans
-(`python3-pil`, `fonts-dejavu-core` on Debian/Ubuntu); neither fonts nor Pillow
-are installed on the appliance for this feature. The renderer accepts
-validated RGB565/BGR565 or byte-aligned 32-bit true-color framebuffers; unavailable
-or unsupported displays retain the console instead. Preparation stops the splash
-and restores its VT before seatd/Cage starts. A 30-second runtime deadline and
-bounded stop recovery prevent an indefinitely owned display. No application,
-kernel, DTB or vendor-bootloader changes are required.
-`logo.nologo=1` removes Linux penguins while retaining both boot consoles;
-the earlier Hardkernel logo is unchanged. The operator accepted the original
-logo-only splash appearance; the lettering revision has host-rendered visual
-evidence, not a new physical HDMI acceptance. Boot-time optimization is deferred
-to the next version.
-
-Splash identity comes from the hash-pinned runtime archive, not the checkout's
-current release configuration. The builder matches its application manifest,
-packaged release metadata and measured HTML hash before drawing the label.
-Release labels are `v1.0.0`; explicit `channel: edge` or `channel: commit`
-metadata uses `source_commit` (a full pinned 40-hex Git ID), displayed as
-`edge · c1037ba3a20d` or `commit · c1037ba3a20d`. Unknown channels and unpinned
-commit names are rejected. This formatting does not implement edge acquisition
-or establish source-to-artifact reproduction. The image manifest records the
-full application identity, pixel digest, composer digest, font hashes and
-Pillow version. Source URLs and full hashes belong in provenance details,
-not the splash; short labels are identification, not authentication.
-
-The image has a 128-MiB ext2 boot partition at 16 MiB and a 2-GiB ext4 root.
-Only the inspected vendor firmware range from 32 KiB to 3 MiB is retained;
-the old MBR, boot filesystem and eMMC root UUID are not copied. The initramfs
-accepts only its new UUID on MMC partition 2 with card type `SD` (not eMMC),
-mounts it `ro,noload`, loads the matching touchscreen modules/quirk and starts
-the packaged PID 1.
-There is no initramfs shell, network setup, filesystem repair or alternate root.
-Vendor firmware fallback **before** our boot script remains unconstrained.
-
-The completed image is 2,298,478,592 bytes (2.14 GiB), SHA-256
-`bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786`.
-Its adjacent `.img.json` records layout, input hashes, boot-file hashes and
-qualification limits. See [SD assembly evidence](docs/vendor-runtime-smoke.md#complete-development-sd-image--2026-10-30).
-
-### Ethernet-assisted development image
-
-`scripts/prepare-management-payload` stages ARM64 Dropbear and BusyBox from the
-same authenticated Debian snapshot as the runtime. It accepts an explicit
-Ed25519 **public** key, records package hashes/source metadata/licenses and
-checks ELF dependency closure; it does not install host packages.
-`scripts/build-sd-management` derives a separate development image by replacing
-only the boot initramfs and its ext2 allocation metadata. It verifies that the
-root filesystem, firmware prefix, kernel, DTB and boot scripts remain unchanged.
-The source image's versioned splash remains included.
-
-The RAM-only controller moves the sole, initially-down `eth0` into a private
-network namespace. DHCP and key-only SSH run there, with private account-file
-overlays and a private executable tmpfs; PID1's accounts, root read-only policy
-and `/run` noexec policy are unchanged. DHCP DNS and default-route options are
-ignored: use a client on the same IPv4 subnet. EntropyLab retains its existing
-sandbox and network prohibition. This is **connected development with public
-vectors only**, never whole-device offline certification or a production image.
-
-Only exact SSH commands `status`, `camera`, `qualify`, `qualify-crash`, `qualify-power`,
-`restart`, `stop` and `crash` are accepted. There is no shell, PTY, file-transfer, port-forwarding
-or reboot API; command arguments are refused. Commands enter PID1's original
-mount/network namespaces before invoking the shared observer or kiosk service
-operations. Concurrent commands are refused, not queued; do not overlap them.
-`qualify` observes for 30 seconds and **stops the kiosk** normally.
-`qualify-crash` observes for 30 seconds, verifies live browser/process identities
-and public runtime/payload canaries, then SIGKILLs the observed session main.
-It passively checks dependency cleanup, signal result, process disappearance
-and canary/path removal; failed service cleanup is an error even if files
-disappeared. A rescue stop after a failed assessment cannot turn it into PASS.
-All qualification commands leave the kiosk stopped; `restart` explicitly
-starts a new session. The shorter `crash` command remains a service-lifecycle
-probe, not the instrumented canary/process qualification. Neither crashes the
-board or management service.
-
-`camera` returns a bounded USB/V4L2 inventory without stopping the kiosk.
-It reports USB VID/PID and printable manufacturer/product descriptors, plus
-advertised formats, frame sizes and intervals for USB-backed capture nodes.
-It does not read USB serial numbers, capture frames, select formats, load
-drivers or grant the browser access. USB presence alone is not working-camera
-evidence. Empty video lists, errors and truncation are reported explicitly;
-continuous/stepwise size ranges include only labelled endpoint interval samples.
-Limits are 32 USB devices, 8 video-node opens, 8 entries per enumeration and
-a 64-KiB response. Device work has a five-second worker deadline; a stuck
-kernel ioctl can outlive termination, so a separate worker lock prevents
-additional device workers from accumulating. This command requires a newly
-built diagnostic image; older installed management images do not gain it.
-
-`qualify-power` is a **fixed 300-second public-canary hold**, not a power-cut
-command. It streams boot identity, ordered sequence and remaining time only
-after observing the live confined browser and all seven fixed public canaries.
-Normal expiry, interruption or policy failure revokes the observation and
-cleans up; a completed hold is always **FAIL**, never a physical-power PASS.
-Lost output is failure and must not bypass cleanup. `status` additionally
-reports the kernel `boot_id` and a fixed seven-path Boolean
-`public_canary_present` map, never arbitrary file contents.
-
-The host-side `scripts/capture-power` requires an independently verified
-known-hosts file, authorized identity path and expected boot UUID. It fsyncs
-bounded public records before showing a coordination gate; three ordered
-samples, at most three seconds of conservative age and at least 120 seconds
-remaining are required. Buffered/stale, wrong-boot or malformed evidence must
-not authorize a cut. It neither actuates power nor infers physical success:
-exit2 is INCONCLUSIVE, exit1 aborts. Optional terminal input `CUT` records only
-an already-performed operator attestation. See the bounded deployment,
-power-removal/back-power, unchanged-media and recovery protocol in
-[native qualification evidence](docs/vendor-runtime-smoke.md).
-Do not run this trial on the older accepted image or cut power from a delayed
-chat cue; it requires a separately coordinated new-candidate session.
-
-The server generates its host key only in guest RAM. On **every boot or service
-restart**, verify its full fingerprint through a trusted local path. In this
-development image, tap **End Session**: after kiosk cleanup, HDMI shows the
-current management IPv4 address and full `SHA256:...` fingerprint. The page
-persists until the next session or boot; no startup display delay is added.
-It is local-only, not a new SSH command, and never interrupts an active kiosk.
-Missing, stale or invalid management identity shows **UNAVAILABLE — DO NOT
-CONNECT**, without a fingerprint. The page warns that this is connected
-development for public test data, not an offline-certified device.
-
-Compare that local fingerprint with the SSH client's entire fingerprint before
-accepting its key, or verify a network-scanned public key before adding it to a
-dedicated known-hosts file. The trusted local serial records remain available.
-A DHCP lease, network prompt or `ssh-keyscan` result alone is not authentication.
-Never disable host-key checking or accept an unverified replacement key. If
-the local record is unavailable, remote access remains unverified.
-
-Build flow (unprivileged; no media writes):
-
-```sh
-scripts/prepare-management-payload \
-  --authorized-key "$HOME/.ssh/rockos-odroid-dev.pub" \
-  --output /dev/shm/management-payload
-TMPDIR=/dev/shm scripts/build-sd-management \
-  --image /path/to/verified-development.img --sha256 "$SOURCE_SHA256" \
-  --management-dir /dev/shm/management-payload \
-  --output /dev/shm/management.img
-scripts/qualify-management-vm \
-  --image /dev/shm/management.img --sha256 "$MANAGEMENT_SHA256" \
-  --output-dir artifacts/management-vm
-```
-The derivative installs the current splash service/drop-in policy while retaining
-the source image's renderer and branded pixels. Splash startup is wanted but has
-no Before/After relationship with preparation: synchronous handoff/cleanup stops
-must not wait on reverse shutdown ordering. The handoff still completes before
-seatd/Cage starts; failures are not hidden with asynchronous stops or longer
-service stop timeouts.
-
-The fixed `camera` command is also exercised over real SSH while the same
-Chromium process remains running; QEMU's absent camera is reported honestly,
-and argument/shell variants are refused. This does not test a physical camera.
-
-The VM runner uses real SSH, pins the host key from its trusted serial pipe,
-checks authentication/command denials and kiosk lifecycle operations, and invokes
-the shared confinement observer in normal and forced-crash modes. It also stages
-the actual packaged splash files and rejects a failed preparation-unit Result
-independently of the
-observer's stopped-state/path checks. Actual Linux VT text and virtio framebuffer
-captures verify the management page, persistence, restart clearing and rejection
-of missing/stale identity. After positive coverage, a VM-only no-op preparation
-cleanup hook deliberately retains a public payload canary and paths:
-`qualify-crash` must reject that state despite successful service results.
-The fixture confirms the retained bytes independently and restores packaged
-cleanup afterward. It uses a Debian VM kernel with headless Cage; it cannot
-accept native HDMI/touch, power loss, secure RAM erasure or production offline
-behavior. Keep the accepted normal SD image as
-rollback and leave eMMC untouched. See the
-[management evidence](docs/vendor-runtime-smoke.md#ethernet-development-management-p04-auto--2026-11-08).
-
-### Guarded removable-SD flashing
-
-The following identity was observed for the operator-authorized spare card;
-it is not a universal device name. Re-identify it after reconnecting hardware.
-Reader serial is not unique card identity. Disable automounters and do not
-exchange media during the operation.
-
-```sh
-python3 scripts/flash-sd \
-  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
-  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
-  --device /dev/sdb --expected-size 15931539456 \
-  --expected-serial 000000002961 --check
-```
-
-Check mode is the default and performs no writes. For the separately authorized
-destructive operation, run the same command with `sudo python3` and replace
-`--check` with `--write` in a local terminal. Enter the sudo password locally,
-then type the exact device path at the confirmation prompt. No backup is made.
-The tool rejects mounted/system/held devices, partitions, changed identity,
-wrong hashes, symlinks and insufficient capacity; write mode obtains exclusive
-access and flushes/compares every image byte by readback. Failure or interruption
-may leave an incomplete card: do not boot it. Bytes beyond the image length are
-not erased; this is not secure erasure.
-
-Native SD root handoff, preparation, broker startup and Cage/display configuration
-have passed. The fifth trial verified HDMI-A-1 mode-setting at 1024×600 with
-session status 0, but intentionally did not launch the application. The new
-application image corrects browser namespace policy incompatibilities reproduced
-under systemd 257. Its packaged-image ARM64 VM smoke starts Chromium, verifies
-read-only sysfs and browser confinement, and passes volatile-state cleanup.
-The operator now reports native SD application startup, warning dismissal,
-touch scrolling/control interaction, End Session, repeated cold starts and USB
-keyboard hotplug passed. The PSBT upload picker opens; actual file import/export
-has not been exercised. The stock release does not include the experimental
-fork's on-screen keyboard. Full-workflow and production qualification remain open. P05's
-external-preservation route is satisfied:
-offline eMMC user-area backup, full byte comparison and both read-only
-filesystem checks passed, and USB recovery access was exercised. This is not
-a tested destructive restore or a full hardware clone. See
-[backup coverage and restore procedure](docs/vendor-runtime-smoke.md#validated-emmc-user-area-backup-and-restore-scope).
-No eMMC overwrite or fuse programming is authorized.
-
-The **normal application image** above, not a display-only probe, passed this
-basic native trial. EntropyLab remains byte-for-byte unchanged; raw browser logs
-remain suppressed, with no SSH/login fallback. See
-[native acceptance, reproduction and next gates](docs/vendor-runtime-smoke.md#native-sd-application-and-touch-acceptance--2026-10-31).
-
-### Standalone qualification (development only)
-
-The normal image above remains the accepted rollback. The qualification tools
-do not flash cards or modify eMMC. Use public vectors only; neither a VM pass
-nor a diagnostic report is production/offline certification.
-
-```sh
-scripts/qualify-sd-vm \
-  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
-  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
-  --output-dir artifacts/qualification-vm-new
-
-TMPDIR=/dev/shm scripts/build-sd-qualification \
-  --image artifacts/rockos-m1s-development-sd-20261031-browser-bind.img \
-  --sha256 bb29e13a44670f33c403aaf3ad2a4f5fc272d3d82a06e01d2671964c08338786 \
-  --output artifacts/rockos-m1s-qualification-new.img
-```
-
-Run unprivileged with new output paths. The VM command requires the retained
-ARM64 kernel/modules and QEMU tools under `artifacts/standalone-smoke-*`;
-it records exact fixture overrides and sanitized verdicts in its output directory.
-The builder requires `debugfs`/`e2fsck`, the source's adjacent manifest and
-about 2.3 GB temporary space plus a complete output image. `TMPDIR` may select
-RAM-backed staging when sufficient memory is available; its path must contain
-only letters, digits, `/`, `_`, `-` and `.`.
-
-The diagnostic changes only boot-initramfs contents and ext2 allocation metadata.
-It stages an observer in RAM, leaves the application/root/kernel/DTB unchanged,
-and stops the session after 120 seconds or normal End Session. The service has
-an independent 345-second fail-safe. A compact status/resource page is replayed
-after compositor shutdown. Process timing is not visible-app readiness.
-
-Rebuilt diagnostics also show bounded startup milestones: initramfs `/run` mount
-and root-ready `/proc/uptime`, systemd userspace and service-main monotonic
-timestamps, observer/browser-presence monotonic timestamps, and final-summary
-kernel uptime. Missing measurements say `UNAVAILABLE`, never an invented zero.
-The clocks are distinct; do not suspend during the trial. Service-main starts
-are not compositor readiness, and browser presence is not the visible warning.
-No application content, journal or page instrumentation is collected.
-For a startup-only trial, leave the warning visible and let the default
-120-second observer finish. Note approximate power-on-to-warning and, if practical,
-power-on-to-final-summary times on the same stopwatch; photograph the final page.
-No repeated PSBT exercise is needed. The latter external time minus the displayed
-final kernel uptime gives only a rough pre-kernel estimate, including observation
-error; the diagnostic itself does not measure firmware or power-on time.
-See [startup attribution evidence](docs/vendor-runtime-smoke.md#bounded-startup-attribution-p15-boot-time--2026-11-08).
-
-Native display/report, sustained workload and controlled power-loss acceptance
-still require an operator trial. Do not overwrite the working card until that
-trial is coordinated and the target is freshly identified.
-
-For the fixed public PSBT workload, add `--public-psbt` to both commands and use
-distinct output paths. The native diagnostic then observes for **300 seconds**,
-with the same 345-second fail-safe; the VM still uses 30-second observation
-windows for lifecycle checks. A guarded preparation hook creates only the pinned
-187-byte `public.psbt` in the existing RAM-backed, read-only browser payload.
-No application/launcher changes or transfer-media access are added. The default
-idle diagnostic has no staged fixture.
-
-In **PSBT → PSBT Editor → Upload .psbt File**, select
-`/opt/rockos-session/public.psbt` inside the browser. Follow the
-[public file-workload procedure and evidence limits](docs/vendor-runtime-smoke.md#ram-staged-public-psbt-workload-p15-psbt-02).
-
-See the [acceptance matrix and evidence limits](docs/vendor-runtime-smoke.md#standalone-policyresource-qualification-preparation--2026-11-01).
-
-
-V1 targets an air-gapped appliance with a minimal kernel (no Wi-Fi/BT code, Ethernet optional/disabled by default in production), SD boot and eMMC installation support, Waveshare HDMI/USB-touch display (+ upstream EntropyLab touchscreen keyboard PR), optional USB keyboard and USB UVC camera QR scanning, read-only system storage, volatile RAM-only session state, and the companion installation CLI ([docs/installer-cli.md](docs/installer-cli.md)). Vu8S and hardware-backed eMMC verified boot are deferred to Post-V1. See [decisions and open questions](PLAN.md#decisions-and-open-questions) for the full decision register.
-
-No project license has been selected yet. Third-party source and binaries retain their own licenses; redistribution review is a release prerequisite.
+- [Development plan and V1 roadmap](PLAN.md)
+- [Companion installation CLI reference](docs/installer-cli.md)
+- [eMMC installation and recovery guide](docs/emmc-install.md)
+- [Application provenance contract](docs/application-provenance.md)
+- [Release verification workflow](docs/release-verification.md)
+- [Waveshare 7inch HDMI LCD C display and touch setup](docs/hdmi-display.md)
+- [Standalone startup and development launcher](docs/development-launcher.md)
+- [Hardware trials and qualification log](docs/vendor-runtime-smoke.md)
