@@ -47,6 +47,14 @@ scripts/rockos-install prepare --base-image BASE.img --html ./entropylab.html [-
 # List candidate removable USB drives (SD cards and UMS-exposed eMMC)
 scripts/rockos-install devices [--all] [--json]
 
+# Build a complete RockOS SD/eMMC image locally from pinned upstream inputs
+scripts/rockos-install build --check-deps
+scripts/rockos-install build --profile production --release [--from-scratch] [--boot-vm] [--output OUT.img]
+scripts/rockos-install build --profile experimental --edge [--from-scratch] [--output OUT.img]
+scripts/rockos-install build --profile experimental --commit 0e8c0297 [--output OUT.img]
+scripts/rockos-install build --profile experimental --html ./entropylab.html [--output OUT.img]
+scripts/rockos-install build --profile dev-shell --edge --ssh-pubkey ~/.ssh/id_ed25519.pub [--output OUT.img]
+
 # Guarded flash to SD card (dry-run check by default; add --write under sudo to flash)
 scripts/rockos-install flash --image PATH --device /dev/sdX [--advanced] [--dry-run | --write]
 
@@ -54,6 +62,17 @@ scripts/rockos-install flash --image PATH --device /dev/sdX [--advanced] [--dry-
 scripts/rockos-install emmc --method ums --image PATH [--device /dev/sdX --write]
 scripts/rockos-install emmc --method ethernet --image PATH --host 192.168.1.252 [--write --confirm-emmc-wipe]
 ```
+
+## Local Self-Build (`rockos-install build`)
+
+Users who prefer not to rely on a prebuilt GitHub Release `.img` can assemble a complete RockOS SD/eMMC image locally via `scripts/rockos-install build`:
+
+- **Profiles:**
+  - `production` (default): builds a `standalone-production` air-gapped image (zero SSH, zero Wi-Fi/BT, `eth0` down, `ro,noload`, `Storage=none`) with a pinned tagged `--release` only; refuses unsigned `--edge`/`--commit`/`--html` snapshots and runs [scripts/verify-production-image](../scripts/verify-production-image) automatically (add `--boot-vm` to also run the ARM64 QEMU air-gap audit).
+  - `experimental`: builds an air-gapped `standalone-development` image (zero SSH, zero management payload, `ro,noload`) allowing `--edge`, `--commit <7-40 hex>`, or local `--html` with the exact version/commit baked into the HDMI boot splash.
+  - `dev-shell`: builds a connected home-LAN development image with full SSH via [scripts/prepare-management-payload](../scripts/prepare-management-payload) and [scripts/build-sd-management](../scripts/build-sd-management) (requires `--ssh-pubkey` or `--management-dir`).
+- **Rootfs modes:** pass `--from-scratch` to build the ARM64 Debian Trixie rootfs directly from GPG-signed `snapshot.debian.org` via `mmdebstrap`, or use a cached runtime tar (`--base-tar`, auto-discovered when present) for a fast ~30s refresh.
+- **Hardware inputs & firmware verification:** `--firmware-prefix` accepts either a 16 MiB `vendor-prefix.bin` or a full M1S `.img` and fail-closed verifies that the `[32 KiB..3 MiB)` Hardkernel SPL/U-Boot/ATF/OP-TEE region matches `7a5c1cd0f556a26097f4fc737529e84e1b38c3806152aa6a5a2626941b790263`. Run `scripts/rockos-install build --check-deps` to inspect host tools and inputs without building.
 
 ## Extensibility Roadmap
 

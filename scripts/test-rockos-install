@@ -260,9 +260,44 @@ def test_repack_and_negative_cases():
     print('PASS: Unprivileged debugfs repacker and negative safety checks')
 
 
+def test_build_guards():
+    # 1. --check-deps runs cleanly and reports tools/inputs
+    res = run_cli('build', '--check-deps')
+    assert 'Host tools:' in res.stdout and 'Build inputs:' in res.stdout
+
+    # 2. Unsigned snapshots refused in --profile production
+    bad1 = run_cli('build', '--profile', 'production', '--edge', expect_ok=False)
+    assert 'Refusing unsigned' in bad1.stderr
+    bad2 = run_cli('build', '--profile', 'production', '--commit', '0e8c0297', expect_ok=False)
+    assert 'Refusing unsigned' in bad2.stderr
+
+    # 3. --profile dev-shell requires --ssh-pubkey or --management-dir
+    bad3 = run_cli('build', '--profile', 'dev-shell', '--edge', expect_ok=False)
+    assert '--ssh-pubkey' in bad3.stderr
+
+    # 4. Missing inputs directory fails closed cleanly
+    bad4 = run_cli('build', '--inputs-dir', '/nonexistent-rockos-inputs', expect_ok=False)
+    assert 'Missing required build inputs' in bad4.stderr
+
+    # 5. Tampered firmware prefix fails closed on [32KiB..3MiB) SPL/U-Boot hash check
+    with tempfile.TemporaryDirectory(prefix='rockos-cli-fw-test-', dir='/dev/shm') as td_str:
+        td = Path(td_str)
+        fake_prefix = td / 'bad-prefix.bin'
+        fake_prefix.write_bytes(b'\0' * (16 * 1024 * 1024))
+        bad5 = run_cli(
+            'build', '--profile', 'production', '--firmware-prefix', fake_prefix,
+            '--output', td / 'never.img', expect_ok=False,
+        )
+        assert 'SPL/U-Boot firmware region' in bad5.stderr or 'Missing required build inputs' in bad5.stderr
+        assert not (td / 'never.img').exists()
+
+    print('PASS: rockos-install build guards and --check-deps')
+
+
 def main():
     test_gpg_verification()
     test_repack_and_negative_cases()
+    test_build_guards()
     print('ALL_ROCKOS_INSTALL_TESTS_PASS')
 
 

@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -29,6 +30,17 @@ CONFIG_DIR = BASE / 'config'
 ARTIFACTS_DIR = BASE / 'artifacts'
 FLASH_SD = BASE / 'scripts/flash-sd'
 INSTALL_EMMC = BASE / 'scripts/rockos-install-emmc'
+BUILD_RUNTIME = BASE / 'scripts/build-debian-runtime'
+BUILD_SD_IMAGE = BASE / 'scripts/build-sd-image'
+PREPARE_MANAGEMENT = BASE / 'scripts/prepare-management-payload'
+BUILD_SD_MANAGEMENT = BASE / 'scripts/build-sd-management'
+VERIFY_PRODUCTION = BASE / 'scripts/verify-production-image'
+DEFAULT_TRIM3_INPUTS = ARTIFACTS_DIR / 'kernel-trim3-inputs-20261108'
+DEFAULT_CAMERA_POLICY = CONFIG_DIR / 'camera-trial.json'
+DEFAULT_RELEASE_PIN = CONFIG_DIR / 'entropylab-release.json'
+EXPECTED_SPL_PREFIX_OFFSET = 32768
+EXPECTED_SPL_PREFIX_LENGTH = 3112960
+EXPECTED_SPL_PREFIX_SHA256 = '7a5c1cd0f556a26097f4fc737529e84e1b38c3806152aa6a5a2626941b790263'
 DEFAULT_DEV_SSH_KEY = Path.home() / '.ssh/rockos-odroid-dev'
 DEFAULT_ENTROPYLAB_REPO = 'OogaBoogaX/entropylab'
 DEFAULT_ENTROPYLAB_BRANCH = 'rock'
@@ -1223,6 +1235,382 @@ def cmd_prepare(args):
     return 0
 
 
+def detect_kernel_release(kernel_bundle):
+    releases = set()
+    with tarfile.open(kernel_bundle, 'r:*') as archive:
+        for member in archive.getmembers():
+            parts = Path(member.name.lstrip('./')).parts
+            if len(parts) >= 3 and parts[0] == 'lib' and parts[1] == 'modules':
+                releases.add(parts[2])
+    if len(releases) != 1:
+        raise InstallError(
+            f'Expected exactly one kernel module release under lib/modules/ in {kernel_bundle}, '
+            f'found: {sorted(releases)}'
+        )
+    return next(iter(releases))
+
+
+def stage_firmware_prefix(src_path, dst_path):
+    """Validate the [32KiB..3MiB) Hardkernel SPL/U-Boot region and stage a 16 MiB prefix."""
+    src_path = src_path.resolve()
+    if not src_path.is_file():
+        raise InstallError(f'Firmware prefix file not found: {src_path}')
+    size = src_path.stat().st_size
+    if size < 16 * 1024 * 1024:
+        raise InstallError(f'Firmware prefix {src_path} is smaller than 16 MiB ({size} bytes)')
+    region_sha = sha256_range(src_path, EXPECTED_SPL_PREFIX_OFFSET, EXPECTED_SPL_PREFIX_LENGTH)
+    if region_sha != EXPECTED_SPL_PREFIX_SHA256:
+        raise InstallError(
+            f'SPL/U-Boot firmware region [32KiB..3MiB) SHA-256 mismatch in {src_path}: '
+            f'expected {EXPECTED_SPL_PREFIX_SHA256}, got {region_sha}'
+        )
+    if size == 16 * 1024 * 1024:
+        shutil.copyfile(src_path, dst_path)
+    else:
+        # Allow extracting the verified first 16 MiB directly from a full Hardkernel/RockOS .img
+        with src_path.open('rb') as src, dst_path.open('wb') as dst:
+            remaining = 16 * 1024 * 1024
+            while remaining > 0:
+                chunk = src.read(min(CHUNK, remaining))
+                if not chunk:
+                    raise InstallError(f'Unexpected EOF extracting firmware prefix from {src_path}')
+                dst.write(chunk)
+                remaining -= len(chunk)
+    return sha256_file(dst_path)[0]
+
+
+def discover_default_base_tar(runtime_profile):
+    candidates = (
+        [ARTIFACTS_DIR / 'standalone-production-20261030-bpf.tar',
+         ARTIFACTS_DIR / 'standalone-development-20261031-browser-bind.tar']
+        if runtime_profile == 'standalone-production'
+        else [ARTIFACTS_DIR / 'standalone-development-20261031-browser-bind.tar',
+              ARTIFACTS_DIR / 'standalone-production-20261030-bpf.tar']
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def inspect_build_prerequisites(args, runtime_profile):
+    inputs_dir = (args.inputs_dir or DEFAULT_TRIM3_INPUTS).resolve()
+    kernel_bundle = (args.kernel_bundle or (inputs_dir / 'kernel-trim3-bundle.tgz')).resolve()
+    busybox = (args.busybox or (inputs_dir / 'busybox-arm64')).resolve()
+    firmware_prefix = (args.firmware_prefix or (inputs_dir / 'vendor-prefix.bin')).resolve()
+    camera_policy = (args.camera_policy or DEFAULT_CAMERA_POLICY).resolve()
+    base_tar = args.base_tar.resolve() if args.base_tar else discover_default_base_tar(runtime_profile)
+
+    required_tools = ['fakeroot', 'mke2fs', 'e2fsck', 'debugfs', 'sfdisk', 'depmod', 'cpio', 'gzip']
+    if args.from_scratch:
+        required_tools.append('mmdebstrap')
+
+    tools = {}
+    missing_tools = []
+    for tool in required_tools:
+        found = shutil.which(tool) or shutil.which(tool, path=SBIN_PATH)
+        tools[tool] = found
+        if not found:
+            missing_tools.append(tool)
+
+    files = {
+        'kernel_bundle': (kernel_bundle, kernel_bundle.is_file()),
+        'busybox': (busybox, busybox.is_file()),
+        'firmware_prefix': (firmware_prefix, firmware_prefix.is_file()),
+        'camera_policy': (camera_policy, camera_policy.is_file()),
+    }
+    if not args.from_scratch:
+        files['base_tar'] = (base_tar, bool(base_tar and base_tar.is_file()))
+
+    missing_files = [k for k, (_p, ok) in files.items() if not ok]
+    return {
+        'tools': tools,
+        'missing_tools': missing_tools,
+        'files': files,
+        'missing_files': missing_files,
+        'inputs_dir': inputs_dir,
+        'kernel_bundle': kernel_bundle,
+        'busybox': busybox,
+        'firmware_prefix': firmware_prefix,
+        'camera_policy': camera_policy,
+        'base_tar': base_tar,
+        'ok': not missing_tools and not missing_files,
+    }
+
+
+def resolve_release_html_and_pin(pin_path, tmp_dir, expected_html_sha256=None):
+    pin_path = pin_path.resolve()
+    if not pin_path.is_file():
+        raise InstallError(f'Release pin config not found: {pin_path}')
+    pin = json.loads(pin_path.read_text(encoding='utf-8'))
+    expected = (expected_html_sha256 or pin.get('html_sha256') or '').lower()
+    if not HEX64_RE.fullmatch(expected):
+        raise InstallError(f'Invalid html_sha256 in release pin {pin_path}')
+    if expected_html_sha256 and expected_html_sha256.lower() != pin['html_sha256'].lower():
+        raise InstallError(
+            f'--expected-html-sha256 ({expected_html_sha256.lower()}) disagrees with pin {pin_path} ({pin["html_sha256"]})'
+        )
+    cached_html = ARTIFACTS_DIR / 'entropylab' / pin['release'] / 'entropylab.html'
+    if cached_html.is_file():
+        got_sha, _ = sha256_file(cached_html)
+        if got_sha == expected:
+            return cached_html, pin
+    artifact_url = pin.get('artifact_url')
+    if not artifact_url:
+        raise InstallError(
+            f'Cached release HTML missing ({cached_html}) and no artifact_url in {pin_path}'
+        )
+    dest = tmp_dir / 'entropylab.html'
+    print(f'Downloading pinned EntropyLab {pin["release"]} from {artifact_url}...')
+    got_sha, _ = http_download_file(artifact_url, dest)
+    if got_sha != expected:
+        raise InstallError(f'Downloaded release HTML SHA-256 mismatch: expected {expected}, got {got_sha}')
+    return dest, pin
+
+
+def cmd_build(args):
+    profile_map = {
+        'production': 'standalone-production',
+        'experimental': 'standalone-development',
+        'dev-shell': 'standalone-development',
+    }
+    runtime_profile = profile_map[args.profile]
+
+    if args.profile == 'production' and (args.edge or args.commit or args.html):
+        raise InstallError(
+            'Refusing unsigned --edge/--commit/--html snapshot in --profile production. '
+            'Use --profile experimental (air-gapped) or --profile dev-shell (connected dev) instead.'
+        )
+    if args.profile == 'dev-shell' and not (args.management_dir or args.ssh_pubkey):
+        raise InstallError('--profile dev-shell requires --ssh-pubkey PATH (or --management-dir PATH)')
+
+    prereq = inspect_build_prerequisites(args, runtime_profile)
+    if args.check_deps:
+        print(f'=== RockOS Local Build Prerequisites (profile={args.profile}, from_scratch={args.from_scratch}) ===')
+        print('Host tools:')
+        for tool, path in prereq['tools'].items():
+            print(f'  [{"OK" if path else "MISSING":7s}] {tool:12s} {path or ""}')
+        print('Build inputs:')
+        for name, (path, ok) in prereq['files'].items():
+            print(f'  [{"OK" if ok else "MISSING":7s}] {name:16s} {path or "(none — pass --from-scratch or --base-tar)"}')
+        if prereq['missing_tools']:
+            print('\nInstall missing tools on Debian/Ubuntu:')
+            print('  sudo apt-get install -y fakeroot e2fsprogs fdisk kmod cpio gzip mmdebstrap')
+        return 0 if prereq['ok'] else 1
+
+    if prereq['missing_tools']:
+        raise InstallError(
+            'Missing required host build tools: ' + ', '.join(prereq['missing_tools'])
+            + ' (run `rockos-install build --check-deps` for install instructions)'
+        )
+    if prereq['missing_files']:
+        hint = (
+            ' (pass --from-scratch to build the Debian rootfs from snapshot.debian.org, '
+            'or supply --inputs-dir / --kernel-bundle / --busybox / --firmware-prefix)'
+        )
+        raise InstallError('Missing required build inputs: ' + ', '.join(prereq['missing_files']) + hint)
+
+    kernel_release = args.kernel_release or detect_kernel_release(prereq['kernel_bundle'])
+    cache_dir = (args.cache_dir or (ARTIFACTS_DIR / 'local-builds')).resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Build in RAM-backed /dev/shm when >= 5 GiB is free (roughly 10x faster than VM disk)
+    build_tmp_parent = choose_repack_tmpdir(5 * 1024 * 1024 * 1024, cache_dir)
+
+    with tempfile.TemporaryDirectory(prefix='rockos-build-', dir=build_tmp_parent) as td_str:
+        work = Path(td_str)
+        # 1. Resolve unmodified EntropyLab HTML and pin metadata
+        if args.edge:
+            print(f'Resolving latest EntropyLab edge ({args.entropylab_repo}@{args.entropylab_branch})...')
+            html_path, pin = fetch_entropylab_commit(
+                args.entropylab_branch, work / 'el', repo=args.entropylab_repo,
+                expected_html_sha256=args.expected_html_sha256, channel='edge',
+                allow_missing_sha256sums=args.allow_missing_sha256sums,
+            )
+        elif args.commit:
+            print(f'Fetching EntropyLab commit {args.commit} from {args.entropylab_repo}...')
+            html_path, pin = fetch_entropylab_commit(
+                args.commit, work / 'el', repo=args.entropylab_repo,
+                expected_html_sha256=args.expected_html_sha256, channel='commit',
+                allow_missing_sha256sums=args.allow_missing_sha256sums,
+            )
+        elif args.html:
+            html_path, pin = prepare_local_html_pin(
+                args.html, source_commit=args.source_commit,
+                expected_html_sha256=args.expected_html_sha256,
+            )
+        else:
+            pin_path = args.release_pin or DEFAULT_RELEASE_PIN
+            html_path, pin = resolve_release_html_and_pin(
+                pin_path, work / 'el', expected_html_sha256=args.expected_html_sha256,
+            )
+
+        pin_file = work / 'application-pin.json'
+        pin_file.write_text(json.dumps(pin, indent=2) + '\n', encoding='utf-8')
+
+        # 2. Build (from signed snapshot.debian.org) or refresh the ARM64 userspace runtime tar
+        runtime_tar = work / 'inputs' / f'{runtime_profile}.tar'
+        runtime_tar.parent.mkdir(parents=True, exist_ok=True)
+        if args.from_scratch:
+            print(f'Building ARM64 {runtime_profile} rootfs from GPG-signed snapshot.debian.org...')
+            rt_cmd = [
+                sys.executable, str(BUILD_RUNTIME), 'build',
+                '--profile', runtime_profile,
+                '--mode', args.mmdebstrap_mode,
+                '--html', str(html_path),
+                '--application-pin', str(pin_file),
+                '--camera-policy', str(prereq['camera_policy']),
+                '--output', str(runtime_tar),
+            ]
+            if args.debian_keyring:
+                rt_cmd.extend(['--keyring', str(args.debian_keyring.resolve())])
+        else:
+            base_tar = prereq['base_tar']
+            print(f'Refreshing {runtime_profile} runtime tar from {base_tar.name}...')
+            base_tar_sha, _ = sha256_file(base_tar)
+            rt_cmd = [
+                sys.executable, str(BUILD_RUNTIME), 'refresh',
+                '--profile', runtime_profile,
+                '--base-tar', str(base_tar),
+                '--base-sha256', base_tar_sha,
+                '--html', str(html_path),
+                '--application-pin', str(pin_file),
+                '--camera-policy', str(prereq['camera_policy']),
+                '--output', str(runtime_tar),
+            ]
+        rt_proc = subprocess.run(rt_cmd, check=False)
+        if rt_proc.returncode != 0:
+            raise InstallError(f'build-debian-runtime failed (rc={rt_proc.returncode})')
+
+        # 3. Stage verified inputs for scripts/build-sd-image
+        inputs_stage = work / 'inputs'
+        staged_kernel = inputs_stage / prereq['kernel_bundle'].name
+        staged_busybox = inputs_stage / 'busybox-arm64'
+        staged_prefix = inputs_stage / 'vendor-prefix.bin'
+        shutil.copyfile(prereq['kernel_bundle'], staged_kernel)
+        shutil.copyfile(prereq['busybox'], staged_busybox)
+        prefix_sha = stage_firmware_prefix(prereq['firmware_prefix'], staged_prefix)
+        runtime_sha, _ = sha256_file(runtime_tar)
+        kernel_sha, _ = sha256_file(staged_kernel)
+        busybox_sha, _ = sha256_file(staged_busybox)
+
+        sd_manifest = {
+            'schema_version': 1,
+            'kernel_release': kernel_release,
+            'qualification': (
+                f'Locally built RockOS {args.profile} SD/eMMC image via rockos-install build'
+            ),
+            'inputs': {
+                'runtime': {
+                    'filename': runtime_tar.name,
+                    'sha256': runtime_sha,
+                    'source': 'build-debian-runtime build (snapshot.debian.org)' if args.from_scratch
+                              else f'build-debian-runtime refresh from {prereq["base_tar"].name}',
+                },
+                'kernel_modules': {
+                    'filename': staged_kernel.name,
+                    'sha256': kernel_sha,
+                    'source': str(prereq['kernel_bundle']),
+                },
+                'busybox': {
+                    'filename': staged_busybox.name,
+                    'sha256': busybox_sha,
+                    'source': str(prereq['busybox']),
+                },
+                'firmware_prefix': {
+                    'filename': staged_prefix.name,
+                    'sha256': prefix_sha,
+                    'source': str(prereq['firmware_prefix']),
+                },
+            },
+            'firmware_regions': [
+                {
+                    'offset': EXPECTED_SPL_PREFIX_OFFSET,
+                    'length': EXPECTED_SPL_PREFIX_LENGTH,
+                    'sha256': EXPECTED_SPL_PREFIX_SHA256,
+                    'evidence': 'Verified Hardkernel ODROID-M1S Lite SPL/U-Boot/ATF/OP-TEE region [32KiB..3MiB)',
+                },
+            ],
+        }
+        sd_manifest_path = work / 'sd-inputs.json'
+        sd_manifest_path.write_text(json.dumps(sd_manifest, indent=2) + '\n', encoding='utf-8')
+
+        # 4. Assemble SD/eMMC disk image under fakeroot
+        staged_base_img = work / 'rockos-base.img'
+        fakeroot_bin = find_tool('fakeroot')
+        print(f'Assembling SD/eMMC disk image ({kernel_release}, {runtime_profile}, app={pin["release"]})...')
+        sd_proc = subprocess.run(
+            [fakeroot_bin, '--', sys.executable, str(BUILD_SD_IMAGE),
+             '--inputs', str(inputs_stage),
+             '--manifest', str(sd_manifest_path),
+             '--output', str(staged_base_img)],
+            check=False,
+        )
+        if sd_proc.returncode != 0:
+            raise InstallError(f'build-sd-image failed (rc={sd_proc.returncode})')
+
+        final_staged_img = staged_base_img
+        if args.profile == 'dev-shell':
+            mgmt_dir = args.management_dir.resolve() if args.management_dir else (work / 'mgmt')
+            if not args.management_dir:
+                prep_cmd = [
+                    sys.executable, str(PREPARE_MANAGEMENT),
+                    '--output', str(mgmt_dir),
+                    '--authorized-key', str(args.ssh_pubkey.resolve()),
+                    '--dev-shell',
+                ]
+                if args.host_key:
+                    prep_cmd.extend(['--host-key', str(args.host_key.resolve())])
+                prep_proc = subprocess.run(prep_cmd, check=False)
+                if prep_proc.returncode != 0:
+                    raise InstallError(f'prepare-management-payload failed (rc={prep_proc.returncode})')
+            base_img_sha, _ = sha256_file(staged_base_img)
+            dev_img = work / 'rockos-dev-shell.img'
+            mgmt_proc = subprocess.run(
+                [sys.executable, str(BUILD_SD_MANAGEMENT),
+                 '--image', str(staged_base_img),
+                 '--sha256', base_img_sha,
+                 '--management-dir', str(mgmt_dir),
+                 '--output', str(dev_img)],
+                check=False,
+            )
+            if mgmt_proc.returncode != 0:
+                raise InstallError(f'build-sd-management failed (rc={mgmt_proc.returncode})')
+            final_staged_img = dev_img
+
+        # 5. Publish output image, manifest, and .sha256 sidecar atomically
+        date_tag = datetime.now(timezone.utc).strftime('%Y%m%d')
+        short_rel = pin['release'][:24]
+        output_path = (
+            args.output.resolve() if args.output
+            else (cache_dir / f'rockos-m1s-{args.profile}-{short_rel}-{date_tag}.img').resolve()
+        )
+        if output_path.exists():
+            raise InstallError(f'Refusing to overwrite existing output image: {output_path}')
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(final_staged_img), str(output_path))
+        shutil.move(str(final_staged_img) + '.json', str(output_path) + '.json')
+        out_sha, _ = sha256_file(output_path)
+        Path(str(output_path) + '.sha256').write_text(f'{out_sha}  {output_path.name}\n', encoding='utf-8')
+
+    # 6. Post-build verification
+    if args.profile == 'production' and not args.skip_verify:
+        print('\nRunning automated production air-gap static audit...')
+        v_cmd = [sys.executable, str(VERIFY_PRODUCTION), '--image', str(output_path)]
+        if args.boot_vm:
+            v_cmd.append('--boot-vm')
+        v_proc = subprocess.run(v_cmd, check=False)
+        if v_proc.returncode != 0:
+            raise InstallError(f'verify-production-image failed on newly built image (rc={v_proc.returncode})')
+
+    final_report = verify_artifact(argparse.Namespace(
+        image=output_path, expected_sha256=out_sha,
+        manifest=None, sig=None, keyring=None, report=args.report,
+    ))
+    print('\n=== Locally Built RockOS Image Ready ===')
+    print_verification(final_report, advanced=args.advanced)
+    return 0
+
+
 def cmd_flash(args):
     report = verify_artifact(args)
     print_verification(report, advanced=args.advanced)
@@ -1324,10 +1712,11 @@ def cmd_wizard(args):
     print('=== RockOS Interactive Installer ===')
     print('Select EntropyLab application channel:')
     print('  1) Verified existing RockOS image (release / local .img)')
-    print('  2) Experimental Edge (latest OogaBoogaX/entropylab rock commit)')
-    print('  3) Specific EntropyLab commit hash (7-40 hex SHA)')
-    print('  4) Local entropylab.html file (e.g. from npm run reproduce)')
-    choice = _prompt('Channel [1-4]', '1')
+    print('  2) Experimental Edge (repack base image with latest rock commit)')
+    print('  3) Specific EntropyLab commit hash (repack base image with 7-40 hex SHA)')
+    print('  4) Local entropylab.html file (repack base image, e.g. npm run reproduce)')
+    print('  5) Build a fresh RockOS image locally from pinned inputs')
+    choice = _prompt('Channel [1-5]', '1')
 
     local_imgs = discover_local_images()
     chosen_image = None
@@ -1379,6 +1768,40 @@ def cmd_wizard(args):
             # Find newest image in install-cache
             cache_imgs = sorted((ARTIFACTS_DIR / 'install-cache').glob('*.img'), key=lambda p: p.stat().st_mtime)
             chosen_image = cache_imgs[-1]
+    elif choice == '5':
+        prof = _prompt('Build profile (production / experimental / dev-shell)', 'production')
+        app_src = 'release' if prof == 'production' else _prompt('App source (release / edge / commit / html)', 'edge')
+        from_scratch = _prompt('Build Debian rootfs from scratch via snapshot.debian.org? (y/N)', 'n').lower().startswith('y')
+        build_ns = argparse.Namespace(
+            profile=prof, check_deps=False,
+            release=(app_src == 'release'), edge=(app_src == 'edge'),
+            commit=None, html=None, source_commit=None, release_pin=None,
+            expected_html_sha256=None, allow_missing_sha256sums=False,
+            entropylab_repo=DEFAULT_ENTROPYLAB_REPO, entropylab_branch=DEFAULT_ENTROPYLAB_BRANCH,
+            from_scratch=from_scratch, mmdebstrap_mode='unshare', debian_keyring=None,
+            base_tar=None, inputs_dir=None, kernel_bundle=None, kernel_release=None,
+            busybox=None, firmware_prefix=None, camera_policy=None,
+            ssh_pubkey=None, host_key=None, management_dir=None,
+            cache_dir=None, output=None, skip_verify=False, boot_vm=False,
+            advanced=advanced, report=None,
+        )
+        if app_src == 'commit':
+            build_ns.commit = _prompt('EntropyLab commit SHA (7-40 hex chars)')
+        elif app_src == 'html':
+            build_ns.html = Path(_prompt('Path to local entropylab.html')).expanduser()
+        if prof == 'dev-shell':
+            build_ns.ssh_pubkey = Path(_prompt('Path to SSH public key (.pub)')).expanduser()
+        out_str = _prompt('Output .img path (Enter for default under artifacts/local-builds/)', '')
+        if out_str:
+            build_ns.output = Path(out_str).expanduser()
+        rc = cmd_build(build_ns)
+        if rc != 0:
+            return rc
+        if build_ns.output:
+            chosen_image = build_ns.output.resolve()
+        else:
+            built_imgs = sorted((ARTIFACTS_DIR / 'local-builds').glob('*.img'), key=lambda p: p.stat().st_mtime)
+            chosen_image = built_imgs[-1]
     else:
         raise InstallError(f'Unknown channel selection: {choice!r}')
 
@@ -1500,6 +1923,49 @@ def build_parser():
     p_prep.add_argument('--advanced', action='store_true', help='Show full verification evidence')
     p_prep.add_argument('--report', type=Path, help='Write JSON verification report for the prepared image')
     p_prep.set_defaults(func=cmd_prepare)
+
+    p_build = sub.add_parser(
+        'build',
+        help='Build a complete RockOS SD/eMMC image locally from pinned upstream inputs',
+    )
+    p_build.add_argument('--profile', choices=('production', 'experimental', 'dev-shell'), default='production',
+                         help='Image profile: production (air-gapped signed release), experimental (air-gapped edge/commit/html), or dev-shell (connected dev SSH)')
+    p_build.add_argument('--check-deps', action='store_true',
+                         help='Check required host tools and local inputs without building')
+    b_app = p_build.add_mutually_exclusive_group(required=False)
+    b_app.add_argument('--release', action='store_true', help='Package pinned EntropyLab release (default)')
+    b_app.add_argument('--edge', action='store_true', help='Package latest unsigned EntropyLab rock commit')
+    b_app.add_argument('--commit', help='Package a specific EntropyLab commit SHA (7-40 hex chars)')
+    b_app.add_argument('--html', type=Path, help='Package a user-supplied local entropylab.html')
+    p_build.add_argument('--release-pin', type=Path, help='Release pin JSON (default: config/entropylab-release.json)')
+    p_build.add_argument('--source-commit', help='Optional 40-hex commit SHA metadata when using --html')
+    p_build.add_argument('--expected-html-sha256', help='Independently obtained expected SHA-256 of entropylab.html')
+    p_build.add_argument('--allow-missing-sha256sums', action='store_true',
+                         help='Allow ancient commits that predate SHA256SUMS.txt')
+    p_build.add_argument('--entropylab-repo', default=DEFAULT_ENTROPYLAB_REPO, help='GitHub repo for --edge/--commit')
+    p_build.add_argument('--entropylab-branch', default=DEFAULT_ENTROPYLAB_BRANCH, help='Branch for --edge')
+    p_build.add_argument('--from-scratch', action='store_true',
+                         help='Build ARM64 Debian rootfs fresh from GPG-signed snapshot.debian.org via mmdebstrap')
+    p_build.add_argument('--mmdebstrap-mode', choices=('unshare', 'root'), default='unshare',
+                         help='mmdebstrap mode when using --from-scratch (default: unshare)')
+    p_build.add_argument('--debian-keyring', type=Path, help='Explicit Debian archive keyring for --from-scratch')
+    p_build.add_argument('--base-tar', type=Path, help='Cached RockOS runtime tar to refresh (default: auto-discover)')
+    p_build.add_argument('--inputs-dir', type=Path, help='Directory containing trim3 kernel bundle, busybox-arm64, and vendor-prefix.bin')
+    p_build.add_argument('--kernel-bundle', type=Path, help='Explicit kernel+modules .tgz bundle')
+    p_build.add_argument('--kernel-release', help='Explicit kernel release string (auto-detected from bundle if omitted)')
+    p_build.add_argument('--busybox', type=Path, help='Explicit ARM64 static busybox binary')
+    p_build.add_argument('--firmware-prefix', type=Path, help='Verified 16 MiB vendor-prefix.bin or full M1S image containing proven SPL/U-Boot region')
+    p_build.add_argument('--camera-policy', type=Path, help='Camera policy JSON (default: config/camera-trial.json)')
+    p_build.add_argument('--ssh-pubkey', type=Path, help='Authorized SSH public key (.pub) for --profile dev-shell')
+    p_build.add_argument('--host-key', type=Path, help='Persistent Dropbear ed25519 host key for --profile dev-shell')
+    p_build.add_argument('--management-dir', type=Path, help='Pre-staged management payload directory for --profile dev-shell')
+    p_build.add_argument('--cache-dir', type=Path, help='Default output directory (default: artifacts/local-builds)')
+    p_build.add_argument('--output', type=Path, help='Explicit output .img path')
+    p_build.add_argument('--skip-verify', action='store_true', help='Skip post-build verify-production-image static audit')
+    p_build.add_argument('--boot-vm', action='store_true', help='Also run ARM64 QEMU air-gap boot audit on built production image')
+    p_build.add_argument('--advanced', action='store_true', help='Show full verification evidence')
+    p_build.add_argument('--report', type=Path, help='Write JSON verification report for the built image')
+    p_build.set_defaults(func=cmd_build)
 
     p_flash = sub.add_parser('flash', help='Verify an image and check or write it to SD / eMMC UMS via scripts/flash-sd')
     add_verify_args(p_flash, require_image=True)
