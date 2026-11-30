@@ -2706,7 +2706,13 @@ Bounds and remaining items:
     `rockos-kiosk-prepare`, `rockos-kiosk-seat`, and `rockos-kiosk-session` all
     `active`; Chromium launched `file:///opt/rockos-session/entropylab.html?osk=1`;
     USB camera `/dev/video0` enumerated cleanly.
-- **Next step:** Test absent-camera boot (`optional: true`) on hardware and
-  proceed to Step 3 (boot dev SD card, stream clean air-gapped M6 production
-  candidate `rockos-m1s-production-v1-rc1-20261129.img` to `/dev/mmcblk0`,
-  remove SD, and complete native air-gapped M6 sign-off).
+- **Native absent-camera eMMC reboot PASS (closes M2):** Operator unplugged
+  the USB camera; triggered reboot over SSH from eMMC. Confirmed `boot_id`
+  rotated `0a8d46e8…` → `b5026d53-40f1-440a-b4f5-a9b018d9856a`, root
+  `/dev/mmcblk0p2` (`ext4 ro,relatime`), `NO_VIDEO_DEVICES`, and
+  `rockos-kiosk-prepare`, `rockos-kiosk-seat`, and `rockos-kiosk-session` all
+  `active` with Chromium serving
+  `file:///opt/rockos-session/entropylab.html?osk=1`.
+- **Next step:** Proceed to Step 3 (boot dev SD card, stream clean air-gapped
+  M6 production candidate `rockos-m1s-production-v1-rc1-20261129.img` to
+  `/dev/mmcblk0`, remove SD, and complete native air-gapped M6 sign-off).
