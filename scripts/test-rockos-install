@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Automated fixture test suite for scripts/rockos-install.
+
+Exercises isolated GPG verification (valid, tampered, revoked), unprivileged
+debugfs ext4 repacking (--html, --keep-release, negative hash/ref checks),
+and CLI subcommand behavior without touching host block devices or ~/.gnupg.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+BASE = Path(__file__).resolve().parent.parent
+CLI = BASE / 'scripts/rockos-install'
+SBIN_PATH = '/usr/sbin:/sbin:/usr/bin:/bin'
+
+
+def find_tool(name):
+    found = shutil.which(name) or shutil.which(name, path=SBIN_PATH)
+    if not found:
+        raise RuntimeError(f'Missing required test dependency: {name}')
+    return found
+
+
+def run_cli(*args, expect_ok=True):
+    proc = subprocess.run(
+        [sys.executable, str(CLI), *map(str, args)],
+        capture_output=True, text=True, check=False,
+    )
+    if expect_ok and proc.returncode != 0:
+        raise AssertionError(f'CLI failed (rc={proc.returncode}): {args}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}')
+    if not expect_ok and proc.returncode == 0:
+        raise AssertionError(f'CLI unexpectedly succeeded: {args}\nSTDOUT:\n{proc.stdout}')
+    return proc
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_gpg_verification():
+    gpg = find_tool('gpg')
+    with tempfile.TemporaryDirectory(prefix='rockos-cli-gpg-test-') as td_str:
+        td = Path(td_str)
+        home = td / 'gnupg'
+        home.mkdir(mode=0o700)
+        base = [gpg, '--no-options', '--homedir', str(home), '--batch', '--no-tty']
+
+        batch_spec = (
+            'Key-Type: eddsa\n'
+            'Key-Curve: ed25519\n'
+            'Key-Usage: sign\n'
+            'Name-Real: RockOS Test Signer\n'
+            'Name-Email: test@example.invalid\n'
+            'Expire-Date: 0\n'
+            '%no-protection\n'
+            '%commit\n'
+        )
+        subprocess.run(base + ['--gen-key'], input=batch_spec, text=True, check=True, capture_output=True)
+        fp_out = subprocess.check_output(base + ['--with-colons', '--list-keys'], text=True)
+        fp = next(line.split(':')[9] for line in fp_out.splitlines() if line.startswith('fpr:'))
+
+        keyring = td / 'pubring.asc'
+        keyring.write_bytes(subprocess.check_output(base + ['--armor', '--export', fp]))
+
+        img = td / 'sample.img'
+        img_data = b'ROCKOS-GPG-TEST-IMAGE' * 512
+        img.write_bytes(img_data)
+        img_sha = sha256_bytes(img_data)
+        (td / 'sample.img.sha256').write_text(f'{img_sha}  sample.img\n')
+        sig = td / 'sample.img.asc'
+        subprocess.run(base + ['--armor', '--detach-sign', '-o', str(sig), str(img)], check=True, capture_output=True)
+
+        # 1. Valid signature + matching SHA-256 passes
+        report_path = td / 'report.json'
+        res = run_cli('verify', '--image', img, '--sig', sig, '--keyring', keyring, '--advanced', '--report', report_path)
+        assert 'Signature check: verified' in res.stdout
+        rep = json.loads(report_path.read_text())
+        assert rep['gpg']['ok'] is True
+        assert rep['gpg']['keys_independently_authenticated'] is False
+
+        # 2. Tampered image fails closed
+        tampered = td / 'tampered.img'
+        tampered.write_bytes(img_data[:-1] + b'X')
+        run_cli('verify', '--image', tampered, '--sig', sig, '--keyring', keyring, expect_ok=False)
+
+        # 3. Revoked key fails closed (REVKEYSIG)
+        rev_cert = home / 'openpgp-revocs.d' / f'{fp}.rev'
+        rev_text = '\n'.join(
+            line[1:] if line.startswith(':') else line
+            for line in rev_cert.read_text().splitlines()
+        )
+        rev_file = td / 'rev.asc'
+        rev_file.write_text(rev_text)
+        subprocess.run(base + ['--import', str(rev_file)], check=True, capture_output=True)
+        rev_keyring = td / 'revoked.asc'
+        rev_keyring.write_bytes(subprocess.check_output(base + ['--armor', '--export', fp]))
+        bad = run_cli('verify', '--image', img, '--sig', sig, '--keyring', rev_keyring, expect_ok=False)
+        assert 'REVKEYSIG' in bad.stderr
+    print('PASS: GPG isolated verification (valid, tampered, revoked)')
+
+
+def build_mini_rockos_image(td):
+    """Create a realistic 2-partition disk image (1 MiB prefix + 2 MiB boot + 12 MiB ext4 root)."""
+    sfdisk = find_tool('sfdisk')
+    mke2fs = find_tool('mke2fs')
+    debugfs = find_tool('debugfs')
+
+    img = td / 'base-mini.img'
+    total_bytes = 16 * 1024 * 1024
+    img.write_bytes(b'\0' * total_bytes)
+
+    # Write recognizable prefix bytes (32 KiB..1 MiB) and partition 1 marker
+    with img.open('r+b') as f:
+        f.seek(32768)
+        f.write(b'RKNS' + b'\x5a' * 4092)
+        f.seek(1 * 1024 * 1024)
+        f.write(b'BOOTPART-MARKER' * 64)
+
+    part_script = 'label: dos\n2048,4096,83,*\n6144,24576,83\n'
+    subprocess.run([sfdisk, '--quiet', str(img)], input=part_script, text=True, check=True)
+
+    ext4 = td / 'root.ext4'
+    root_bytes = 24576 * 512
+    ext4.write_bytes(b'\0' * root_bytes)
+    subprocess.run([mke2fs, '-t', 'ext4', '-q', '-F', str(ext4)], check=True)
+
+    old_html = td / 'old.html'
+    old_html.write_text('<!doctype html><title>EntropyLab v1.0.0</title>\n')
+    old_sha = sha256_bytes(old_html.read_bytes())
+    old_pin = {
+        'channel': 'release',
+        'release': 'v1.0.0',
+        'source_commit': 'a' * 40,
+        'html_sha256': old_sha,
+        'html_bytes': old_html.stat().st_size,
+    }
+    old_pin_file = td / 'old-release.json'
+    old_pin_file.write_text(json.dumps(old_pin, indent=2) + '\n')
+    old_manifest = {'profile': 'standalone-production', 'application': old_pin, 'application_measured_sha256': old_sha}
+    old_manifest_file = td / 'old-manifest.json'
+    old_manifest_file.write_text(json.dumps(old_manifest, indent=2) + '\n')
+    old_profile_file = td / 'old-profile'
+    old_profile_file.write_text('standalone-production\n')
+
+    cmds = '\n'.join([
+        'mkdir /etc',
+        'mkdir /etc/rockos',
+        f'write {old_profile_file} /etc/rockos/profile',
+        'mkdir /opt',
+        'mkdir /opt/rockos-dev',
+        'mkdir /opt/rockos-dev/releases',
+        'mkdir /opt/rockos-dev/releases/v1.0.0',
+        f'write {old_html} /opt/rockos-dev/releases/v1.0.0/entropylab.html',
+        f'write {old_pin_file} /opt/rockos-dev/release.json',
+        'mkdir /usr',
+        'mkdir /usr/share',
+        'mkdir /usr/share/rockos',
+        f'write {old_manifest_file} /usr/share/rockos/runtime-manifest.json',
+    ]) + '\n'
+    subprocess.run([debugfs, '-w', '-f', '-', str(ext4)], input=cmds, text=True, check=True, capture_output=True)
+
+    with ext4.open('rb') as src, img.open('r+b') as dst:
+        dst.seek(6144 * 512)
+        dst.write(src.read())
+
+    img_sha = sha256_bytes(img.read_bytes())
+    Path(str(img) + '.json').write_text(json.dumps({
+        'schema_version': 1,
+        'runtime_profile': 'standalone-production',
+        'sha256': img_sha,
+        'bytes': total_bytes,
+        'application': old_pin,
+    }, indent=2) + '\n')
+    return img, img_sha
+
+
+def test_repack_and_negative_cases():
+    debugfs = find_tool('debugfs')
+    with tempfile.TemporaryDirectory(prefix='rockos-cli-repack-test-', dir='/dev/shm') as td_str:
+        td = Path(td_str)
+        base_img, base_sha = build_mini_rockos_image(td)
+        prefix_boot_before = sha256_bytes(base_img.read_bytes()[:6144 * 512])
+
+        new_html = td / 'reproduced-entropylab.html'
+        new_html.write_text('<!doctype html><script>/* general-osk */</script><h1>New</h1>\n')
+        new_html_sha = sha256_bytes(new_html.read_bytes())
+        out_img = td / 'repacked-local.img'
+
+        # 1. Valid local-html repack
+        res = run_cli(
+            'prepare', '--base-image', base_img, '--html', new_html,
+            '--source-commit', 'b' * 40, '--expected-html-sha256', new_html_sha,
+            '--output', out_img, '--advanced',
+        )
+        assert 'UNSIGNED / EXPERIMENTAL' in res.stdout
+        assert 'OSK warning' not in res.stdout  # general-osk detected
+        assert out_img.is_file()
+        assert Path(str(out_img) + '.json').is_file()
+        assert Path(str(out_img) + '.sha256').is_file()
+
+        # Prefix + boot partition must be 100% byte-for-byte identical
+        prefix_boot_after = sha256_bytes(out_img.read_bytes()[:6144 * 512])
+        assert prefix_boot_after == prefix_boot_before, 'Prefix/boot changed during repack!'
+
+        # Derived image must pass rockos-install verify cleanly
+        ver = run_cli('verify', '--image', out_img, '--json')
+        vrep = json.loads(ver.stdout)
+        assert vrep['digest_status'] == 'match'
+        assert vrep['metadata']['base_image_sha256'] == base_sha
+        assert vrep['metadata']['application']['html_sha256'] == new_html_sha
+        assert vrep['metadata']['application']['osk_supported'] is True
+
+        # Confirm old release HTML is gone inside repacked ext4
+        ext4_rb = td / 'rb.ext4'
+        ext4_rb.write_bytes(out_img.read_bytes()[6144 * 512:])
+        old_check = subprocess.run(
+            [debugfs, '-R', 'stat /opt/rockos-dev/releases/v1.0.0/entropylab.html', str(ext4_rb)],
+            capture_output=True, text=True, check=False,
+        )
+        assert 'File not found' in old_check.stderr
+
+        # 2. HTML without OSK emits honest OSK warning
+        no_osk_html = td / 'old-no-osk.html'
+        no_osk_html.write_text('<!doctype html><h1>Legacy</h1>\n')
+        out_legacy = td / 'repacked-legacy.img'
+        res_legacy = run_cli('prepare', '--base-image', base_img, '--html', no_osk_html, '--output', out_legacy)
+        assert 'OSK warning:' in res_legacy.stdout
+
+        # 3. Negative: mismatched --expected-html-sha256 fails closed
+        run_cli(
+            'prepare', '--base-image', base_img, '--html', new_html,
+            '--expected-html-sha256', '0' * 64, '--output', td / 'bad.img',
+            expect_ok=False,
+        )
+        assert not (td / 'bad.img').exists()
+
+        # 4. Negative: refusing in-place overwrite of --base-image
+        run_cli(
+            'prepare', '--base-image', base_img, '--html', new_html, '--output', base_img,
+            expect_ok=False,
+        )
+
+        # 5. Negative: invalid commit SHA rejected
+        run_cli(
+            'prepare', '--base-image', base_img, '--commit', 'not-a-hex-sha',
+            '--output', td / 'bad-commit.img', expect_ok=False,
+        )
+
+        # 6. Negative: ethernet eMMC --write without --confirm-emmc-wipe refused
+        run_cli(
+            'emmc', '--method', 'ethernet', '--image', out_img, '--write',
+            expect_ok=False,
+        )
+
+    print('PASS: Unprivileged debugfs repacker and negative safety checks')
+
+
+def main():
+    test_gpg_verification()
+    test_repack_and_negative_cases()
+    print('ALL_ROCKOS_INSTALL_TESTS_PASS')
+
+
+if __name__ == '__main__':
+    main()

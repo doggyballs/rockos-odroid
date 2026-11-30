@@ -1,76 +1,61 @@
 # RockOS Installation CLI (`rockos-install`)
 
-Status: **V1 CLI implemented in [scripts/rockos-install](../scripts/rockos-install) (tracked in `PLAN.md` under M4 / P54).**
+Status: **Implemented in [scripts/rockos-install](../scripts/rockos-install) with automated fixture suite [scripts/test-rockos-install](../scripts/test-rockos-install) (tracked in `PLAN.md` under M4 / P54).**
 
-Previously, only high-level provenance requirements for a companion installer were sketched in [application-provenance.md](application-provenance.md) (focused on offline update bundles), and CLI implementation was deferred under `D13`. Under `D15`, the installation CLI is promoted into V1 scope so users have a single, auditable command-line tool to prepare and verify RockOS media.
+`rockos-install` runs on a user's connected Linux workstation (zero external Python dependencies; modular `DeviceBackend` ready for a future macOS `diskutil` backend) to verify, prepare, and safely install RockOS images onto SD cards or ODROID-M1S Lite onboard eMMC without modifying upstream EntropyLab bytes or handling wallet secrets.
 
-## Purpose and Core Promise
+## Core Principles
 
-`rockos-install` runs on a user's ordinary connected computer (Linux first; portable Python 3 stdlib where practical) to prepare an offline RockOS appliance without modifying EntropyLab's upstream bytes.
-
-Core principles:
 1. **Unchanged upstream EntropyLab:** the CLI never patches, rebundles, or injects code into `entropylab.html`.
-2. **Transparent, inspectable verification:** every downloaded image and application artifact is checked by SHA-256 and available PGP signatures, with an explicit **Advanced** view so users can verify everything independently with standard tools (`sha256sum`, `gpg`).
-3. **Safe destructive writes:** reuses the guardrails proven in `scripts/flash-sd` (explicit device confirmation, refusal of system/mounted/undersized targets, exclusive writes, and full byte-for-byte readback verification).
-4. **Never handles secrets:** the CLI never touches seed phrases, private keys, wallet backups, or signing operations.
+2. **Transparent, fail-closed verification:** every base image, downloaded release, and EntropyLab snapshot is checked by SHA-256 and optional isolated GnuPG verification (`--sig` + `--keyring`, never touching `~/.gnupg`). Invalid, expired, or revoked signatures (`REVKEYSIG`) and digest mismatches always fail closed.
+3. **Safe destructive writes:** SD and UMS eMMC flashing delegates to [scripts/flash-sd](../scripts/flash-sd) (explicit target confirmation, refusal of system/mounted/undersized targets, exclusive writes, and full byte-for-byte readback). Dev Ethernet eMMC flashing delegates to [scripts/rockos-install-emmc](../scripts/rockos-install-emmc) with `fsync` + `BLKFLSBUF` + full readback + SPL/U-Boot prefix verification.
+4. **Never handles secrets:** the CLI never touches seeds, private keys, wallet backups, or signing operations.
 
-## V1 Capabilities
+## Application Channels
 
-### 1. Channel & Version Selection
-- **Release (default):** selects a tagged RockOS image and its pinned, tagged upstream EntropyLab release (never a silent moving `latest`).
-- **Experimental Edge (opt-in):** selects an explicit, immutable upstream commit/artifact pin, clearly labelled as experimental/unsigned and unsuitable for real wallet secrets unless independently audited.
-- **Local Image / Bundle:** accepts an already-downloaded or locally built RockOS image + manifest for offline/air-gapped host flashing.
+- **Signed Release (`--keep-release` / `--base-release TAG`):** uses a verified RockOS release image and its pinned, tagged upstream EntropyLab release directly (no repacking needed).
+- **Experimental Edge (`--edge`):** resolves `OogaBoogaX/entropylab` branch `rock` HEAD to an immutable 40-hex commit SHA, fetches `entropylab.html`, `SHA256SUMS.txt`, and `entropylab.html.ots` (if present), verifies the HTML SHA-256 against `SHA256SUMS.txt` (and optional `--expected-html-sha256`), and surgically repacks only partition 2's three application-pin files via unprivileged `debugfs` + `e2fsck -fn`.
+- **Specific Commit Hash (`--commit <7-40 hex SHA>`):** uses the exact same verified fetch and repacker path for any immutable EntropyLab commit (useful for audited pinning, instant rollback, or testing specific OTS-upgraded commits).
+- **User-Supplied Local HTML (`--html PATH`):** injects a user's locally reproduced `entropylab.html` (for example from `npm run reproduce`) onto a verified RockOS base image.
 
-### 2. Verification Views (Normal & Advanced)
-- **Normal view (default):** runs required SHA-256 and signature checks automatically and prints a concise summary:
-  - RockOS release version and image SHA-256
-  - EntropyLab version/channel, source commit, and HTML SHA-256
-  - Signature check outcome (valid / missing / revoked / skipped) and explicit note that bundled keys are not independent real-world identity authentication
-- **Advanced view (`--advanced` / `verify --verbose`):** exposes full verification evidence without weakening failure behavior:
-  - Expected vs. computed full SHA-256 digests and their source
-  - Original manifest (`SHA256SUMS.txt`), detached signatures (`SHA256SUMS.asc`), and full signer primary/signing fingerprints
-  - Option to pass an independently obtained expected hash (`--expected-sha256`) or custom isolated keyring (`--keyring`), without modifying the user's personal `~/.gnupg`
-  - Copyable standalone `sha256sum` and `gpg` commands so users can repeat the exact checks outside `rockos-install`
-  - Machine-readable JSON verification report (`--report PATH`) containing no private data
+All `--edge`, `--commit`, and `--html` outputs are explicitly labelled as unsigned/experimental, keep `[0..part2_offset)` (MBR, Hardkernel SPL/U-Boot, kernel, DTB, initrd, `boot.scr`) 100% byte-for-byte unchanged, warn honestly if the HTML predates `?osk=1` touchscreen keyboard support, and emit a derived `.img.json` + `.img.sha256` recording `base_image_sha256`, `source_commit`, `html_sha256`, and `e2fsck_fn_passed: true`.
 
-Revoked, expired, or invalid signatures fail closed under default release policy; digest mismatches are never bypassable.
+## Verification Views (Normal & Advanced)
 
-### 3. Installation Targets (SD & eMMC)
-- **Bootable SD card (V1 primary):**
-  - Lists removable block devices with model, size, transport, and mount status.
-  - Refuses mounted partitions, root/system disks, symlinks, and undersized targets.
-  - Requires typing the exact target device path (or explicit non-interactive flags in scripted tests) before writing.
-  - Writes image cleanly and performs full byte-for-byte readback verification.
-- **eMMC installation support (V1):**
-  - Prepares either:
-    1. Direct write when the ODROID-M1S Lite eMMC is exposed over USB mass-storage (UMS / recovery mode), using the exact same guarded write + readback path as SD, **or**
-    2. A self-contained verified SD installer/flasher workflow (or documented one-command transfer) that writes the verified RockOS image cleanly to onboard eMMC and verifies readback.
-  - Exact eMMC installation mechanism will be finalized during M3 once tested natively on the ODROID-M1S Lite with the existing `P05` eMMC backup as safety net.
+- **Normal view (default):** prints image profile, kernel, EntropyLab channel/release/commit/HTML SHA-256, digest status, signature status, and honest trust/unsigned warnings.
+- **Advanced view (`--advanced`):** adds UTC timestamp, every expected hash source, full signer primary/signing fingerprints, rejected GPG events, trust caveats, and copyable standalone `sha256sum` / `gpg` commands.
+- **JSON report (`--report PATH`):** writes machine-readable verification evidence containing no private data.
 
-### 4. Optional Hardware/Profile Selection
-- Production builds default to **air-gapped** (no Wi-Fi/BT kernel code, Ethernet disabled by default, read-only root, RAM-only session state).
-- If an explicitly opt-in Ethernet-enabled or development profile is offered, the CLI labels it clearly and warns that connected/development images are not for real secrets.
-
-## Proposed CLI Surface (V1)
+## CLI Reference
 
 ```sh
-# List available or local RockOS / EntropyLab versions
-rockos-install list
+# Interactive guided wizard (default when run with no args on a TTY)
+scripts/rockos-install
+scripts/rockos-install wizard
 
-# Download and inspect verification evidence (no disk writes)
-rockos-install verify [--version TAG | --image PATH] [--advanced] [--keyring PATH] [--report FILE]
+# List configured pins, local images, and optional remote GitHub releases/edge
+scripts/rockos-install list [--remote] [--json]
 
-# Inspect candidate removable target drives safely
-rockos-install devices
+# Verify a local RockOS image or EntropyLab HTML artifact (no writes)
+scripts/rockos-install verify --image PATH [--expected-sha256 HEX] [--sig FILE --keyring FILE] [--advanced] [--report FILE]
 
-# Guarded flash to SD card or UMS-attached eMMC with full readback
-rockos-install flash [--version TAG | --image PATH] --device /dev/sdX [--advanced] [--dry-run]
+# Prepare a repacked RockOS image from a verified base image (edge, specific commit, or local HTML)
+scripts/rockos-install prepare --base-image BASE.img --edge [--output OUT.img] [--advanced]
+scripts/rockos-install prepare --base-image BASE.img --commit 0e8c0297 [--expected-html-sha256 HEX] [--output OUT.img] [--advanced]
+scripts/rockos-install prepare --base-image BASE.img --html ./entropylab.html [--source-commit 40HEX] [--output OUT.img]
+
+# List candidate removable USB drives (SD cards and UMS-exposed eMMC)
+scripts/rockos-install devices [--all] [--json]
+
+# Guarded flash to SD card (dry-run check by default; add --write under sudo to flash)
+scripts/rockos-install flash --image PATH --device /dev/sdX [--advanced] [--dry-run | --write]
+
+# Install to onboard eMMC via USB UMS or dev-shell Ethernet SSH
+scripts/rockos-install emmc --method ums --image PATH [--device /dev/sdX --write]
+scripts/rockos-install emmc --method ethernet --image PATH --host 192.168.1.252 [--write --confirm-emmc-wipe]
 ```
 
-## V1 vs. Post-V1 Scope
+## Extensibility Roadmap
 
-- **In V1:** Linux Python 3 CLI (wrapping/consolidating `scripts/fetch_entropylab.py` and `scripts/flash-sd`), release + opt-in pinned edge support, normal + advanced verification views, guarded SD flashing and eMMC installation path, unit/fixture tests covering tamper/revocation/wrong-device rejection.
-- **Deferred to Post-V1 (V2+):**
-  - Desktop GUI wrapper / Windows & macOS signed installers
-  - In-appliance offline delta updater (`P55`) — V1 updates by flashing a newly verified whole image via `rockos-install`
-  - Hardware-backed verified boot key-signing workflows (`D09`)
+- **Self-contained eMMC Installer SD (`--method installer-sd`):** planned drop-in target mode for `emmc` that builds a single air-gapped SD card carrying the compressed verified production image + HDMI readback status (no Ethernet or USB-OTG cable needed).
+- **macOS host support:** planned drop-in `MacOSDiskutilBackend(DeviceBackend)` implementing `list_devices()` and `flash_image()` via `diskutil` + raw `/dev/rdiskN`.

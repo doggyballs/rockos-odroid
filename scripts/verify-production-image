@@ -44,12 +44,13 @@ def debugfs_stat(fs_img, remote_path):
     return proc.stdout if proc.returncode == 0 and 'Inode:' in proc.stdout else None
 
 
-def verify_static(image_path):
+def verify_static(image_path, allow_repacked_edge=False):
+    expected_profile = 'standalone-development' if allow_repacked_edge else 'standalone-production'
     manifest_path = Path(str(image_path) + '.json')
     require(manifest_path.is_file(), f'Missing image manifest: {manifest_path}')
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-    require(manifest.get('runtime_profile') == 'standalone-production',
-            f'Expected standalone-production, got {manifest.get("runtime_profile")}')
+    require(manifest.get('runtime_profile') == expected_profile,
+            f'Expected {expected_profile}, got {manifest.get("runtime_profile")}')
     require(manifest.get('boot_media') == ['SD', 'MMC'],
             f'Expected SD|MMC boot_media, got {manifest.get("boot_media")}')
     require('mode' not in manifest, f'Unexpected dev derivative mode: {manifest.get("mode")}')
@@ -92,8 +93,8 @@ def verify_static(image_path):
 
         # 2. Inspect root filesystem
         profile_txt = debugfs_cat(root_img, '/etc/rockos/profile', work)
-        require(profile_txt is not None and profile_txt.strip() == b'standalone-production',
-                'Root /etc/rockos/profile is not standalone-production')
+        require(profile_txt is not None and profile_txt.strip() == expected_profile.encode('ascii'),
+                f'Root /etc/rockos/profile is not {expected_profile}')
         require(debugfs_stat(root_img, '/opt/rockos-session') is not None,
                 'Missing /opt/rockos-session bind mount directory')
 
@@ -143,9 +144,10 @@ def verify_static(image_path):
     return checks
 
 
-def verify_vm_boot(image_path):
+def verify_vm_boot(image_path, allow_repacked_edge=False):
     """Cold-boot the production image in ARM64 QEMU with a virtual NIC attached
     and verify air-gap (eth0 DOWN, zero sockets, zero SSH), ro,noload, and optional camera."""
+    expected_profile = 'standalone-development' if allow_repacked_edge else 'standalone-production'
     vm_mod = runpy.run_path(str(BASE / 'scripts/qualify-sd-vm'))
     qual = runpy.run_path(str(BASE / 'scripts/build-sd-qualification'))
     tools = BASE / 'artifacts/standalone-smoke-tools'
@@ -167,7 +169,7 @@ def check(cond, name):
         sys.exit(1)
 
 # 1. Profile & root mount
-check(Path("/etc/rockos/profile").read_text().strip() == "standalone-production", "profile")
+check(Path("/etc/rockos/profile").read_text().strip() == ''' + json.dumps(expected_profile) + ''', "profile")
 mnt = json.loads(subprocess.check_output(["findmnt", "--json", "--target", "/", "--output", "FSTYPE,OPTIONS"], text=True))["filesystems"][0]
 opts = mnt["options"].split(",")
 check(mnt["fstype"] == "ext4" and "ro" in opts, "root_ro")
@@ -199,7 +201,7 @@ loader2 = importlib.machinery.SourceFileLoader("rockos_chromium", "/usr/libexec/
 spec2 = importlib.util.spec_from_loader(loader2.name, loader2)
 ch = importlib.util.module_from_spec(spec2)
 loader2.exec_module(ch)
-digest, _ = ch.artifact(profile="standalone-production")
+digest, _ = ch.artifact(profile=''' + json.dumps(expected_profile) + ''')
 check(len(digest) == 64, "artifact_integrity")
 
 print("PROD_VM_AUDIT_PASS " + digest, flush=True)
@@ -316,10 +318,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', required=True, type=Path)
     parser.add_argument('--boot-vm', action='store_true', help='Also cold-boot in ARM64 QEMU to verify runtime air-gap')
+    parser.add_argument('--allow-repacked-edge', action='store_true',
+                        help='Audit an air-gapped image repacked with an unsigned edge/commit HTML snapshot')
     args = parser.parse_args()
-    result = verify_static(args.image.resolve())
+    result = verify_static(args.image.resolve(), allow_repacked_edge=args.allow_repacked_edge)
     if args.boot_vm:
-        result.update(verify_vm_boot(args.image.resolve()))
+        result.update(verify_vm_boot(args.image.resolve(), allow_repacked_edge=args.allow_repacked_edge))
     print(json.dumps(result, indent=2))
     return 0
 

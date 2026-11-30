@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """RockOS companion installation CLI (V1 — see docs/installer-cli.md).
 
-Inspect, verify (normal and --advanced views), and safely flash RockOS images
-to removable SD cards or USB-attached eMMC targets without modifying upstream
-EntropyLab bytes or handling wallet secrets.
+Inspect, verify (normal and --advanced views), prepare (--release, --edge,
+--commit <sha>, or local --html via unprivileged ext4 repacking), and safely
+install RockOS images to SD cards or ODROID-M1S Lite eMMC without modifying
+upstream EntropyLab bytes or handling wallet secrets.
 """
 import argparse
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import re
@@ -18,19 +21,39 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 
 BASE = Path(__file__).resolve().parent.parent
 CONFIG_DIR = BASE / 'config'
 ARTIFACTS_DIR = BASE / 'artifacts'
 FLASH_SD = BASE / 'scripts/flash-sd'
+INSTALL_EMMC = BASE / 'scripts/rockos-install-emmc'
+DEFAULT_DEV_SSH_KEY = Path.home() / '.ssh/rockos-odroid-dev'
+DEFAULT_ENTROPYLAB_REPO = 'OogaBoogaX/entropylab'
+DEFAULT_ENTROPYLAB_BRANCH = 'rock'
+DEFAULT_ROCKOS_REPO = 'doggyballs/rockos-odroid'
+SBIN_PATH = '/usr/sbin:/sbin:/usr/bin:/bin'
 CHUNK = 4 * 1024 * 1024
+USER_AGENT = 'rockos-install/1'
 REJECTED_GPG_STATUS = {
     'BADSIG', 'ERRSIG', 'EXPSIG', 'EXPKEYSIG', 'REVKEYSIG', 'NO_PUBKEY', 'FAILURE',
 }
+SAFE_RELEASE_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+HEX64_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+HEX40_RE = re.compile(r'^[0-9a-fA-F]{40}$')
+HEX_SHORT_RE = re.compile(r'^[0-9a-fA-F]{7,40}$')
 
 
 class InstallError(RuntimeError):
-    """Fail-closed error for verification or target safety violations."""
+    """Fail-closed error for verification, network, or target safety violations."""
+
+
+def find_tool(name):
+    found = shutil.which(name) or shutil.which(name, path=SBIN_PATH)
+    if not found:
+        raise InstallError(f'Required tool not found: {name}')
+    return found
 
 
 def sha256_file(path):
@@ -46,23 +69,102 @@ def sha256_file(path):
     return digest.hexdigest(), size
 
 
+def sha256_range(path, offset, length):
+    digest = hashlib.sha256()
+    remaining = length
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        while remaining > 0:
+            chunk = stream.read(min(CHUNK, remaining))
+            if not chunk:
+                raise InstallError(f'Unexpected EOF reading {path} at offset {offset}')
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
+
+
 def parse_sha256_sidecar(sidecar, target_name):
-    for line in sidecar.read_text(encoding='utf-8').splitlines():
+    return parse_sha256_text(sidecar.read_text(encoding='utf-8'), target_name, str(sidecar))
+
+
+def parse_sha256_text(text, target_name, source_label='SHA256SUMS'):
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         match = re.fullmatch(r'([0-9a-fA-F]{64})\s+\*?(.+)', line)
         if not match:
-            raise InstallError(f'Malformed SHA-256 sidecar: {sidecar}')
+            raise InstallError(f'Malformed SHA-256 manifest line in {source_label}: {line!r}')
         if Path(match[2]).name == target_name:
             return match[1].lower()
-    raise InstallError(f'No matching entry for {target_name} in {sidecar}')
+    raise InstallError(f'No matching entry for {target_name} in {source_label}')
+
+
+def _github_headers(url, accept=None):
+    headers = {'User-Agent': USER_AGENT}
+    if accept:
+        headers['Accept'] = accept
+    token = os.environ.get('GITHUB_TOKEN')
+    if token and (url.startswith('https://api.github.com/') or url.startswith('https://github.com/')):
+        headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
+def http_get_bytes(url, timeout=60, accept=None):
+    if not url.startswith('https://'):
+        raise InstallError(f'Refusing non-HTTPS URL: {url}')
+    req = urllib.request.Request(url, headers=_github_headers(url, accept=accept))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        raise InstallError(f'HTTP {exc.code} fetching {url}') from exc
+    except urllib.error.URLError as exc:
+        raise InstallError(f'Network error fetching {url}: {exc.reason}') from exc
+
+
+def http_get_json(url, timeout=30):
+    raw = http_get_bytes(url, timeout=timeout, accept='application/vnd.github+json')
+    try:
+        return json.loads(raw.decode('utf-8'))
+    except Exception as exc:
+        raise InstallError(f'Invalid JSON response from {url}') from exc
+
+
+def http_download_file(url, dest_path, timeout=120):
+    if not url.startswith('https://'):
+        raise InstallError(f'Refusing non-HTTPS URL: {url}')
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers=_github_headers(url))
+    digest = hashlib.sha256()
+    size = 0
+    tmp_path = dest_path.with_name(dest_path.name + '.partial')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open('wb') as out:
+            while True:
+                chunk = resp.read(CHUNK)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, dest_path)
+    except urllib.error.HTTPError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise InstallError(f'HTTP {exc.code} downloading {url}') from exc
+    except urllib.error.URLError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise InstallError(f'Network error downloading {url}: {exc.reason}') from exc
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return digest.hexdigest(), size
 
 
 def verify_gpg_detached(data_path, sig_path, keyring_path):
-    gpg = shutil.which('gpg')
-    if not gpg:
-        raise InstallError('GnuPG (`gpg`) is required for signature verification')
+    gpg = find_tool('gpg')
     for label, p in (('data', data_path), ('signature', sig_path), ('keyring', keyring_path)):
         if not p.is_file():
             raise InstallError(f'Missing {label} file: {p}')
@@ -121,6 +223,115 @@ def verify_gpg_detached(data_path, sig_path, keyring_path):
         }
 
 
+# ---------------------------------------------------------------------------
+# Platform device backend abstraction (Linux implemented; macOS plugs in here)
+# ---------------------------------------------------------------------------
+
+class DeviceBackend:
+    """Platform-specific removable block device discovery and guarded flashing."""
+
+    platform_name = 'abstract'
+
+    def list_devices(self, include_all=False):
+        raise NotImplementedError
+
+    def flash_image(self, image_path, sha256, device_path, expected_size=None,
+                    expected_serial=None, write=False):
+        raise NotImplementedError
+
+
+class LinuxBlockBackend(DeviceBackend):
+    platform_name = 'linux'
+
+    def list_devices(self, include_all=False):
+        lsblk = find_tool('lsblk')
+        proc = subprocess.run(
+            [lsblk, '--json', '--bytes', '--list', '--output',
+             'NAME,PATH,MAJ:MIN,TYPE,SIZE,RM,RO,TRAN,MODEL,SERIAL,MOUNTPOINTS'],
+            check=True, capture_output=True, text=True,
+            env={'PATH': SBIN_PATH, 'LC_ALL': 'C'},
+        )
+        rows = json.loads(proc.stdout).get('blockdevices', [])
+        results = []
+        for row in rows:
+            if row.get('type') != 'disk':
+                continue
+            is_usb_rm = (row.get('tran') == 'usb' and row.get('rm') in (True, 1))
+            if not include_all and not is_usb_rm:
+                continue
+            mounts = [m for m in (row.get('mountpoints') or []) if m]
+            prefix = row['name']
+            for other in rows:
+                if other.get('type') == 'part' and str(other.get('name', '')).startswith(prefix):
+                    mounts.extend(m for m in (other.get('mountpoints') or []) if m)
+            eligible = (
+                is_usb_rm
+                and row.get('ro') in (False, 0)
+                and (row.get('size') or 0) > 0
+                and bool(row.get('serial'))
+                and not mounts
+            )
+            results.append({
+                'path': row.get('path'),
+                'size_bytes': row.get('size'),
+                'tran': row.get('tran'),
+                'removable': bool(row.get('rm')),
+                'readonly': bool(row.get('ro')),
+                'model': (row.get('model') or '').strip(),
+                'serial': (row.get('serial') or '').strip(),
+                'mounts': mounts,
+                'flash_eligible': eligible,
+            })
+        return results
+
+    def flash_image(self, image_path, sha256, device_path, expected_size=None,
+                    expected_serial=None, write=False):
+        if expected_size is None or expected_serial is None:
+            matches = [d for d in self.list_devices(include_all=True) if d['path'] == device_path]
+            if len(matches) != 1:
+                raise InstallError(f'Device {device_path} not found in lsblk inventory')
+            dev = matches[0]
+            if expected_size is None:
+                expected_size = dev['size_bytes']
+            if expected_serial is None:
+                expected_serial = dev['serial']
+            if not expected_serial:
+                raise InstallError(
+                    f'Device {device_path} has no USB serial; pass --expected-serial explicitly '
+                    'or use a USB SD/UMS reader'
+                )
+
+        cmd = [
+            sys.executable, str(FLASH_SD),
+            '--image', str(image_path),
+            '--sha256', sha256,
+            '--device', device_path,
+            '--expected-size', str(expected_size),
+            '--expected-serial', expected_serial,
+            '--write' if write else '--check',
+        ]
+        print('Delegating to guarded flasher:')
+        print('  ' + ' '.join(shlex.quote(c) for c in cmd))
+        if write and os.geteuid() != 0:
+            print('\nWrite mode requires root privileges. Run the command above with `sudo`.',
+                  file=sys.stderr)
+            return 2
+        return subprocess.run(cmd, check=False).returncode
+
+
+def get_device_backend():
+    if sys.platform.startswith('linux'):
+        return LinuxBlockBackend()
+    raise InstallError(
+        f'Platform {sys.platform!r} does not have a block-device backend yet '
+        '(Linux is supported in V1; macOS diskutil backend is planned as a drop-in DeviceBackend subclass).'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Local & remote release/commit discovery
+# ---------------------------------------------------------------------------
+
 def load_pin_configs():
     entries = []
     for name in ('entropylab-release.json', 'entropylab-camera-trial.json'):
@@ -153,16 +364,483 @@ def discover_local_images():
             meta = json.loads(meta_path.read_text(encoding='utf-8'))
         except Exception:
             continue
+        app = meta.get('application') if isinstance(meta.get('application'), dict) else {}
         images.append({
             'path': str(path),
             'size_bytes': path.stat().st_size,
             'mode': meta.get('mode', meta.get('runtime_profile', 'unknown')),
+            'runtime_profile': meta.get('runtime_profile'),
             'kernel_release': meta.get('kernel_release'),
+            'application_release': app.get('release'),
+            'application_channel': app.get('channel'),
             'qualification': meta.get('qualification'),
             'manifest_path': str(meta_path),
         })
     return images
 
+
+def resolve_github_commit(repo, ref):
+    """Resolve a branch name or commit SHA prefix to an immutable 40-hex commit record."""
+    url = f'https://api.github.com/repos/{repo}/commits/{ref}'
+    data = http_get_json(url)
+    sha = data.get('sha', '')
+    if not HEX40_RE.fullmatch(sha):
+        raise InstallError(f'Unexpected commit SHA from GitHub for {repo}@{ref}: {sha!r}')
+    commit_obj = data.get('commit') or {}
+    author = commit_obj.get('committer') or commit_obj.get('author') or {}
+    subject = (commit_obj.get('message') or '').splitlines()[0] if commit_obj.get('message') else ''
+    return {
+        'repo': repo,
+        'ref': ref,
+        'sha': sha.lower(),
+        'date': author.get('date'),
+        'subject': subject,
+        'html_url': data.get('html_url'),
+    }
+
+
+def fetch_github_releases(repo, limit=10):
+    url = f'https://api.github.com/repos/{repo}/releases?per_page={int(limit)}'
+    items = http_get_json(url)
+    if not isinstance(items, list):
+        raise InstallError(f'Unexpected releases payload from {url}')
+    releases = []
+    for item in items:
+        releases.append({
+            'tag': item.get('tag_name'),
+            'name': item.get('name'),
+            'prerelease': bool(item.get('prerelease')),
+            'published_at': item.get('published_at'),
+            'html_url': item.get('html_url'),
+            'assets': [
+                {
+                    'name': a.get('name'),
+                    'size': a.get('size'),
+                    'download_url': a.get('browser_download_url'),
+                }
+                for a in (item.get('assets') or [])
+            ],
+        })
+    return releases
+
+
+def fetch_entropylab_commit(commit_ref, dest_dir, repo=DEFAULT_ENTROPYLAB_REPO,
+                            expected_html_sha256=None, channel='commit',
+                            allow_missing_sha256sums=False):
+    """Fetch unmodified entropylab.html at an exact immutable commit and verify its digest."""
+    if HEX40_RE.fullmatch(commit_ref):
+        try:
+            meta = resolve_github_commit(repo, commit_ref.lower())
+        except InstallError:
+            meta = {
+                'repo': repo, 'ref': commit_ref.lower(), 'sha': commit_ref.lower(),
+                'date': None, 'subject': None, 'html_url': f'https://github.com/{repo}/commit/{commit_ref.lower()}',
+            }
+    elif HEX_SHORT_RE.fullmatch(commit_ref) or channel == 'edge':
+        meta = resolve_github_commit(repo, commit_ref)
+    else:
+        raise InstallError(f'Invalid commit reference {commit_ref!r}: pass a 7-40 hex Git commit SHA')
+
+    sha = meta['sha']
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_base = f'https://raw.githubusercontent.com/{repo}/{sha}'
+
+    html_path = dest_dir / 'entropylab.html'
+    html_url = f'{raw_base}/entropylab.html'
+    computed_sha, html_bytes = http_download_file(html_url, html_path)
+
+    sums_sha = None
+    sums_path = dest_dir / 'SHA256SUMS.txt'
+    try:
+        http_download_file(f'{raw_base}/SHA256SUMS.txt', sums_path, timeout=30)
+        sums_sha = parse_sha256_sidecar(sums_path, 'entropylab.html')
+    except InstallError as exc:
+        sums_path.unlink(missing_ok=True)
+        if not allow_missing_sha256sums and not expected_html_sha256:
+            raise InstallError(
+                f'Commit {sha} has no SHA256SUMS.txt ({exc}). Supply --expected-html-sha256 '
+                'or pass --allow-missing-sha256sums to proceed without commit-sidecar matching.'
+            ) from exc
+
+    if sums_sha and computed_sha != sums_sha:
+        raise InstallError(
+            f'entropylab.html at {sha} does not match its SHA256SUMS.txt: '
+            f'expected {sums_sha}, computed {computed_sha}'
+        )
+    if expected_html_sha256:
+        if not HEX64_RE.fullmatch(expected_html_sha256):
+            raise InstallError('--expected-html-sha256 must be a 64-character hex SHA-256 digest')
+        if computed_sha != expected_html_sha256.lower():
+            raise InstallError(
+                f'entropylab.html SHA-256 mismatch against --expected-html-sha256: '
+                f'expected {expected_html_sha256.lower()}, computed {computed_sha}'
+            )
+
+    ots_path = dest_dir / 'entropylab.html.ots'
+    ots_sha = None
+    try:
+        ots_sha, _ = http_download_file(f'{raw_base}/entropylab.html.ots', ots_path, timeout=30)
+    except InstallError:
+        ots_path.unlink(missing_ok=True)
+
+    html_sample = html_path.read_bytes()
+    osk_supported = b'general-osk' in html_sample or b'initGeneralOsk' in html_sample
+    # rockos-chromium enforces channel == 'edge', release == 'edge-' + <40-hex>,
+    # and development_only == True for any non-release snapshot.
+    release_id = f'edge-{sha}'
+    if not SAFE_RELEASE_RE.fullmatch(release_id):
+        raise InstallError(f'Unsafe derived release identifier: {release_id!r}')
+
+    pin = {
+        'channel': 'edge',
+        'requested_channel': channel,
+        'release': release_id,
+        'source_commit': sha,
+        'source_commit_date': meta.get('date'),
+        'source_commit_subject': meta.get('subject'),
+        'artifact_repository': f'https://github.com/{repo}',
+        'artifact_url': html_url,
+        'html_sha256': computed_sha,
+        'html_bytes': html_bytes,
+        'sha256sums_matched': sums_sha is not None,
+        'ots_sha256': ots_sha,
+        'osk_supported': osk_supported,
+        'development_only': True,
+        'provenance': (
+            f'Unchanged upstream entropylab.html fetched from immutable commit {sha} '
+            f'in {repo}; no maintainer PGP release signature verified.'
+        ),
+        'signature_acceptance': 'Unsigned commit snapshot (not a PGP-signed release)',
+        'qualification': (
+            'EXPERIMENTAL / UNSIGNED SNAPSHOT: verify independently before any real wallet use'
+        ),
+    }
+    return html_path, pin
+
+
+def prepare_local_html_pin(html_path, source_commit=None, expected_html_sha256=None):
+    html_path = html_path.resolve()
+    if not html_path.is_file():
+        raise InstallError(f'Local HTML file not found: {html_path}')
+    computed_sha, html_bytes = sha256_file(html_path)
+    if expected_html_sha256:
+        if not HEX64_RE.fullmatch(expected_html_sha256):
+            raise InstallError('--expected-html-sha256 must be a 64-character hex SHA-256 digest')
+        if computed_sha != expected_html_sha256.lower():
+            raise InstallError(
+                f'Local HTML SHA-256 mismatch: expected {expected_html_sha256.lower()}, computed {computed_sha}'
+            )
+    if source_commit:
+        if not HEX40_RE.fullmatch(source_commit):
+            raise InstallError('--source-commit must be a 40-character hex Git commit SHA')
+        effective_commit = source_commit.lower()
+        commit_is_html_prefix = False
+    else:
+        effective_commit = computed_sha[:40]
+        commit_is_html_prefix = True
+    html_data = html_path.read_bytes()
+    osk_supported = b'general-osk' in html_data or b'initGeneralOsk' in html_data
+    release_id = f'edge-{effective_commit}'
+    pin = {
+        'channel': 'edge',
+        'requested_channel': 'local-html',
+        'release': release_id,
+        'source_commit': effective_commit,
+        'source_commit_is_html_prefix': commit_is_html_prefix,
+        'html_sha256': computed_sha,
+        'html_bytes': html_bytes,
+        'osk_supported': osk_supported,
+        'development_only': True,
+        'provenance': f'User-supplied local HTML {html_path.name} (unchanged bytes).',
+        'signature_acceptance': 'User-supplied local file (no repository signature checked)',
+        'qualification': 'USER-SUPPLIED LOCAL HTML: provenance rests on user verification',
+    }
+    return html_path, pin
+
+
+# ---------------------------------------------------------------------------
+# Unprivileged surgical ext4 repacker (partition 2 only; prefix & /boot untouched)
+# ---------------------------------------------------------------------------
+
+def read_partition_layout(image_path):
+    sfdisk = find_tool('sfdisk')
+    proc = subprocess.run(
+        [sfdisk, '--json', str(image_path)],
+        check=True, capture_output=True, text=True,
+        env={'PATH': SBIN_PATH, 'LC_ALL': 'C'},
+    )
+    table = json.loads(proc.stdout).get('partitiontable') or {}
+    sector_size = int(table.get('sectorsize') or 512)
+    parts = table.get('partitions') or []
+    if len(parts) < 2:
+        raise InstallError(f'Expected at least 2 partitions in {image_path}, found {len(parts)}')
+    p1, p2 = parts[0], parts[1]
+    return {
+        'boot_offset': int(p1['start']) * sector_size,
+        'boot_bytes': int(p1['size']) * sector_size,
+        'root_offset': int(p2['start']) * sector_size,
+        'root_bytes': int(p2['size']) * sector_size,
+    }
+
+
+def _debugfs_run(ext4_path, commands, write=False):
+    debugfs = find_tool('debugfs')
+    cmd = [debugfs]
+    if write:
+        cmd.append('-w')
+    cmd.extend(['-f', '-', str(ext4_path)])
+    proc = subprocess.run(cmd, input=commands, text=True, capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise InstallError(f'debugfs failed (rc={proc.returncode}): {proc.stderr.strip()}')
+    return proc
+
+
+def _debugfs_dump_file(ext4_path, inner_path, out_path):
+    debugfs = find_tool('debugfs')
+    proc = subprocess.run(
+        [debugfs, '-R', f'dump {inner_path} {out_path}', str(ext4_path)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not out_path.is_file():
+        raise InstallError(f'debugfs failed to read {inner_path} from rootfs: {proc.stderr.strip()}')
+
+
+def materialise_base_image(src_path, dest_img_path):
+    """Copy a raw .img or decompress a .img.gz/.img.xz base image into dest_img_path."""
+    src_path = src_path.resolve()
+    name = src_path.name.lower()
+    if name.endswith('.xz'):
+        opener = lambda p: lzma.open(p, 'rb')
+    elif name.endswith('.gz'):
+        opener = lambda p: gzip.open(p, 'rb')
+    else:
+        opener = lambda p: p.open('rb')
+
+    dest_img_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    with opener(src_path) as src, dest_img_path.open('wb') as dst:
+        while True:
+            chunk = src.read(CHUNK)
+            if not chunk:
+                break
+            dst.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return digest.hexdigest(), size
+
+
+def choose_repack_tmpdir(root_bytes, fallback_dir):
+    """Prefer RAM-backed /dev/shm when enough headroom exists to avoid slow disk churn."""
+    shm = Path('/dev/shm')
+    needed = root_bytes + 512 * 1024 * 1024
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            if shutil.disk_usage(shm).free >= needed:
+                return str(shm)
+        except OSError:
+            pass
+    return str(fallback_dir)
+
+
+def repack_image_html(base_image_path, base_report, html_path, pin, output_path):
+    """Swap only EntropyLab HTML + release.json + runtime-manifest.json in partition 2."""
+    debugfs_bin = find_tool('debugfs')
+    e2fsck_bin = find_tool('e2fsck')
+    del debugfs_bin  # presence verified
+
+    new_release = pin['release']
+    if not SAFE_RELEASE_RE.fullmatch(new_release):
+        raise InstallError(f'Invalid release identifier for ext4 path: {new_release!r}')
+    if base_image_path.resolve() == output_path.resolve():
+        raise InstallError('--output must not overwrite --base-image in place')
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    work_img = output_path.with_name(output_path.name + '.partial')
+
+    try:
+        base_raw_sha, img_size = materialise_base_image(base_image_path, work_img)
+        layout = read_partition_layout(work_img)
+        root_offset = layout['root_offset']
+        root_bytes = layout['root_bytes']
+        if root_offset + root_bytes > img_size:
+            raise InstallError('Partition 2 extends past end of base image')
+
+        prefix_and_boot_sha_before = sha256_range(work_img, 0, root_offset)
+        tmp_parent = choose_repack_tmpdir(root_bytes, output_path.parent)
+
+        with tempfile.TemporaryDirectory(prefix='rockos-repack-', dir=tmp_parent) as tmp_str:
+            tmp = Path(tmp_str)
+            ext4_path = tmp / 'rootfs.ext4'
+            # Extract partition 2 cleanly into temp file
+            with work_img.open('rb') as src, ext4_path.open('wb') as dst:
+                src.seek(root_offset)
+                rem = root_bytes
+                while rem > 0:
+                    chunk = src.read(min(CHUNK, rem))
+                    if not chunk:
+                        raise InstallError('Short read extracting partition 2')
+                    dst.write(chunk)
+                    rem -= len(chunk)
+
+            # Read existing release.json and runtime-manifest.json from partition 2
+            old_pin_file = tmp / 'old-release.json'
+            old_manifest_file = tmp / 'old-runtime-manifest.json'
+            _debugfs_dump_file(ext4_path, '/opt/rockos-dev/release.json', old_pin_file)
+            _debugfs_dump_file(ext4_path, '/usr/share/rockos/runtime-manifest.json', old_manifest_file)
+
+            old_pin = json.loads(old_pin_file.read_text(encoding='utf-8'))
+            old_release = old_pin.get('release')
+            if not isinstance(old_release, str) or not SAFE_RELEASE_RE.fullmatch(old_release):
+                raise InstallError(f'Unexpected existing release name in base image: {old_release!r}')
+
+            manifest = json.loads(old_manifest_file.read_text(encoding='utf-8'))
+            # Preserve standalone-production strictness: unsigned edge/commit/local-html
+            # snapshots honestly mark /etc/rockos/profile as standalone-development while
+            # keeping the base image's air-gapped OS (no SSH, no Wi-Fi/BT, eth0 down, ro,noload).
+            profile_updated = False
+            effective_profile = manifest.get('profile', 'standalone-development')
+            if pin.get('channel') == 'edge' and effective_profile == 'standalone-production':
+                effective_profile = 'standalone-development'
+                manifest['profile'] = effective_profile
+                profile_updated = True
+
+            manifest['application'] = pin
+            manifest['application_measured_sha256'] = pin['html_sha256']
+            manifest['repacked_by'] = 'rockos-install'
+            manifest['repacked_from_base_sha256'] = base_raw_sha
+
+            new_pin_file = tmp / 'new-release.json'
+            new_manifest_file = tmp / 'new-runtime-manifest.json'
+            new_profile_file = tmp / 'new-profile'
+            staged_html = tmp / 'entropylab.html'
+            new_pin_file.write_text(json.dumps(pin, indent=2) + '\n', encoding='utf-8')
+            new_manifest_file.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+            new_profile_file.write_text(effective_profile + '\n', encoding='utf-8')
+            shutil.copyfile(html_path, staged_html)
+
+            old_html_inner = f'/opt/rockos-dev/releases/{old_release}/entropylab.html'
+            old_dir_inner = f'/opt/rockos-dev/releases/{old_release}'
+            new_dir_inner = f'/opt/rockos-dev/releases/{new_release}'
+            new_html_inner = f'{new_dir_inner}/entropylab.html'
+
+            cmds = [
+                f'rm {old_html_inner}',
+            ]
+            if new_release != old_release:
+                cmds.append(f'rmdir {old_dir_inner}')
+                cmds.append(f'mkdir {new_dir_inner}')
+                cmds.append(f'set_inode_field {new_dir_inner} mode 040755')
+                cmds.append(f'set_inode_field {new_dir_inner} uid 0')
+                cmds.append(f'set_inode_field {new_dir_inner} gid 0')
+            cmds.extend([
+                f'write {staged_html} {new_html_inner}',
+                f'set_inode_field {new_html_inner} mode 0100444',
+                f'set_inode_field {new_html_inner} uid 0',
+                f'set_inode_field {new_html_inner} gid 0',
+                'rm /opt/rockos-dev/release.json',
+                f'write {new_pin_file} /opt/rockos-dev/release.json',
+                'set_inode_field /opt/rockos-dev/release.json mode 0100444',
+                'set_inode_field /opt/rockos-dev/release.json uid 0',
+                'set_inode_field /opt/rockos-dev/release.json gid 0',
+                'rm /usr/share/rockos/runtime-manifest.json',
+                f'write {new_manifest_file} /usr/share/rockos/runtime-manifest.json',
+                'set_inode_field /usr/share/rockos/runtime-manifest.json mode 0100644',
+                'set_inode_field /usr/share/rockos/runtime-manifest.json uid 0',
+                'set_inode_field /usr/share/rockos/runtime-manifest.json gid 0',
+            ])
+            if profile_updated:
+                cmds.extend([
+                    'rm /etc/rockos/profile',
+                    f'write {new_profile_file} /etc/rockos/profile',
+                    'set_inode_field /etc/rockos/profile mode 0100444',
+                    'set_inode_field /etc/rockos/profile uid 0',
+                    'set_inode_field /etc/rockos/profile gid 0',
+                ])
+            _debugfs_run(ext4_path, '\n'.join(cmds) + '\n', write=True)
+
+            # Fail closed unless repacked ext4 passes read-only fsck cleanly
+            fsck = subprocess.run(
+                [e2fsck_bin, '-fn', str(ext4_path)],
+                capture_output=True, text=True, check=False,
+            )
+            if fsck.returncode != 0:
+                raise InstallError(f'Repacked ext4 failed e2fsck -fn (rc={fsck.returncode}): {fsck.stdout}{fsck.stderr}')
+
+            # Verify exact readback of all 3 updated files
+            rb_html = tmp / 'rb-entropylab.html'
+            rb_pin = tmp / 'rb-release.json'
+            rb_manifest = tmp / 'rb-runtime-manifest.json'
+            _debugfs_dump_file(ext4_path, new_html_inner, rb_html)
+            _debugfs_dump_file(ext4_path, '/opt/rockos-dev/release.json', rb_pin)
+            _debugfs_dump_file(ext4_path, '/usr/share/rockos/runtime-manifest.json', rb_manifest)
+
+            rb_html_sha, rb_html_len = sha256_file(rb_html)
+            if rb_html_sha != pin['html_sha256'] or rb_html_len != pin['html_bytes']:
+                raise InstallError('Repacked entropylab.html readback SHA-256/size mismatch')
+            if rb_pin.read_bytes() != new_pin_file.read_bytes():
+                raise InstallError('Repacked release.json readback mismatch')
+            if rb_manifest.read_bytes() != new_manifest_file.read_bytes():
+                raise InstallError('Repacked runtime-manifest.json readback mismatch')
+
+            # Write repacked partition 2 back into work_img at exact original offset
+            with ext4_path.open('rb') as src, work_img.open('r+b') as dst:
+                dst.seek(root_offset)
+                written = 0
+                while True:
+                    chunk = src.read(CHUNK)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    written += len(chunk)
+                if written != root_bytes:
+                    raise InstallError(f'Partition 2 size mismatch during writeback ({written} != {root_bytes})')
+                dst.flush()
+                os.fsync(dst.fileno())
+
+        prefix_and_boot_sha_after = sha256_range(work_img, 0, root_offset)
+        if prefix_and_boot_sha_after != prefix_and_boot_sha_before:
+            raise InstallError('Prefix or boot partition changed unexpectedly during repack')
+
+        out_sha, out_size = sha256_file(work_img)
+        os.replace(work_img, output_path)
+    except Exception:
+        work_img.unlink(missing_ok=True)
+        raise
+
+    base_meta = dict(base_report.get('metadata') or {})
+    derived_meta = dict(base_meta)
+    derived_meta.update({
+        'schema_version': 1,
+        'sha256': out_sha,
+        'output_sha256': out_sha,
+        'bytes': out_size,
+        'runtime_profile': effective_profile,
+        'base_image': str(base_image_path.resolve()),
+        'base_image_sha256': base_raw_sha,
+        'base_image_compressed_sha256': base_report.get('computed_sha256'),
+        'application': pin,
+        'repacked_at_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'repacked_checks': {
+            'e2fsck_fn_passed': True,
+            'prefix_and_boot_unchanged': True,
+            'html_readback_sha256_match': True,
+            'profile_downgraded_for_unsigned_snapshot': profile_updated,
+        },
+        'qualification': pin['qualification'],
+    })
+    meta_path = Path(str(output_path) + '.json')
+    sidecar_path = Path(str(output_path) + '.sha256')
+    meta_path.write_text(json.dumps(derived_meta, indent=2) + '\n', encoding='utf-8')
+    sidecar_path.write_text(f'{out_sha}  {output_path.name}\n', encoding='utf-8')
+    return output_path, derived_meta
+
+
+# ---------------------------------------------------------------------------
+# Verification & reporting
+# ---------------------------------------------------------------------------
 
 def verify_artifact(args):
     now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -171,8 +849,9 @@ def verify_artifact(args):
     image_meta = None
     target_kind = None
 
-    if args.image is not None:
-        target_path = args.image.resolve()
+    image_arg = getattr(args, 'image', None)
+    if image_arg is not None:
+        target_path = image_arg.resolve()
         target_kind = 'rockos-image'
         if not target_path.is_file():
             raise InstallError(f'Image file not found: {target_path}')
@@ -180,7 +859,7 @@ def verify_artifact(args):
         if meta_path.is_file():
             image_meta = json.loads(meta_path.read_text(encoding='utf-8'))
             manifest_sha = image_meta.get('sha256') or image_meta.get('output_sha256')
-            if isinstance(manifest_sha, str) and re.fullmatch(r'[0-9a-fA-F]{64}', manifest_sha):
+            if isinstance(manifest_sha, str) and HEX64_RE.fullmatch(manifest_sha):
                 expected_sources.append(('image-manifest', str(meta_path), manifest_sha.lower()))
         sidecar = Path(str(target_path) + '.sha256')
         if sidecar.is_file():
@@ -204,12 +883,12 @@ def verify_artifact(args):
         expected_sources.append(('repository-pin', str(pin_file), pin['html_sha256'].lower()))
         image_meta = {'application': pin}
 
-    if args.expected_sha256:
-        if not re.fullmatch(r'[0-9a-fA-F]{64}', args.expected_sha256):
+    if getattr(args, 'expected_sha256', None):
+        if not HEX64_RE.fullmatch(args.expected_sha256):
             raise InstallError('--expected-sha256 must be a 64-character hex SHA-256 digest')
         expected_sources.append(('cli-expected-sha256', 'user-argument', args.expected_sha256.lower()))
 
-    if args.manifest:
+    if getattr(args, 'manifest', None):
         expected_sources.append(('manifest-file', str(args.manifest),
                                  parse_sha256_sidecar(args.manifest, target_path.name)))
 
@@ -229,11 +908,13 @@ def verify_artifact(args):
         digest_status = 'unpinned-fingerprint-only'
 
     gpg_report = None
-    if args.sig or args.keyring:
-        if not (args.sig and args.keyring):
+    sig_arg = getattr(args, 'sig', None)
+    keyring_arg = getattr(args, 'keyring', None)
+    if sig_arg or keyring_arg:
+        if not (sig_arg and keyring_arg):
             raise InstallError('Signature verification requires both --sig and --keyring')
-        sig_target = args.manifest if args.manifest else target_path
-        gpg_report = verify_gpg_detached(sig_target, args.sig.resolve(), args.keyring.resolve())
+        sig_target = args.manifest if getattr(args, 'manifest', None) else target_path
+        gpg_report = verify_gpg_detached(sig_target, sig_arg.resolve(), keyring_arg.resolve())
         if not gpg_report['ok']:
             raise InstallError(
                 f'GPG signature verification REJECTED: {gpg_report["rejected_events"] or "no valid signatures"}'
@@ -264,9 +945,10 @@ def verify_artifact(args):
         'metadata': image_meta,
         'reproduce_commands': reproduce,
     }
-    if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    report_path = getattr(args, 'report', None)
+    if report_path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     return report
 
 
@@ -278,11 +960,19 @@ def print_verification(report, advanced=False):
         print(f'RockOS profile:  {meta.get("runtime_profile") or meta.get("mode")} (mode: {meta.get("mode", "base")})')
     if meta.get('kernel_release'):
         print(f'Kernel release:  {meta["kernel_release"]}')
+    if meta.get('base_image_sha256'):
+        print(f'Base image SHA:  {meta["base_image_sha256"]}')
     app = meta.get('application')
     if isinstance(app, dict):
         print(f'EntropyLab:      {app.get("release")} (channel: {app.get("channel", "release")}, commit: {app.get("source_commit", "unknown")})')
+        if app.get('source_commit_date') or app.get('source_commit_subject'):
+            print(f'Commit info:     {app.get("source_commit_date") or "-"}  {app.get("source_commit_subject") or ""}')
         if app.get('html_sha256'):
             print(f'HTML SHA-256:    {app["html_sha256"]}')
+        if app.get('osk_supported') is False:
+            print('OSK warning:     This EntropyLab HTML predates ?osk=1 touchscreen keyboard support (USB keyboard needed).')
+        if app.get('development_only') or app.get('channel') in ('edge', 'commit', 'local-html'):
+            print('Channel warning: UNSIGNED / EXPERIMENTAL snapshot — verify independently before any real wallet use.')
     print(f'Digest status:   {report["digest_status"].upper()}')
     print(f'Computed SHA256: {report["computed_sha256"]}')
     if report['expected_sha256']:
@@ -315,56 +1005,44 @@ def print_verification(report, advanced=False):
             print(f'  {cmd}')
 
 
-def list_devices(include_all=False):
-    proc = subprocess.run(
-        ['/usr/bin/lsblk', '--json', '--bytes', '--list', '--output',
-         'NAME,PATH,MAJ:MIN,TYPE,SIZE,RM,RO,TRAN,MODEL,SERIAL,MOUNTPOINTS'],
-        check=True, capture_output=True, text=True,
-        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
-    )
-    rows = json.loads(proc.stdout).get('blockdevices', [])
-    results = []
-    for row in rows:
-        if row.get('type') != 'disk':
-            continue
-        is_usb_rm = (row.get('tran') == 'usb' and row.get('rm') in (True, 1))
-        if not include_all and not is_usb_rm:
-            continue
-        mounts = [m for m in (row.get('mountpoints') or []) if m]
-        # Check partition mounts too
-        prefix = row['name']
-        for other in rows:
-            if other.get('type') == 'part' and str(other.get('name', '')).startswith(prefix):
-                mounts.extend(m for m in (other.get('mountpoints') or []) if m)
-        eligible = (
-            is_usb_rm
-            and row.get('ro') in (False, 0)
-            and (row.get('size') or 0) > 0
-            and bool(row.get('serial'))
-            and not mounts
-        )
-        results.append({
-            'path': row.get('path'),
-            'size_bytes': row.get('size'),
-            'tran': row.get('tran'),
-            'removable': bool(row.get('rm')),
-            'readonly': bool(row.get('ro')),
-            'model': (row.get('model') or '').strip(),
-            'serial': (row.get('serial') or '').strip(),
-            'mounts': mounts,
-            'flash_eligible': eligible,
-        })
-    return results
-
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
 
 def cmd_list(args):
     data = {
         'pins': load_pin_configs(),
         'local_images': discover_local_images(),
     }
+    if args.remote:
+        remote = {}
+        try:
+            remote['rockos_releases'] = fetch_github_releases(args.rockos_repo, limit=5)
+        except InstallError as exc:
+            remote['rockos_releases_error'] = str(exc)
+        try:
+            remote['entropylab_releases'] = fetch_github_releases(args.entropylab_repo, limit=5)
+        except InstallError as exc:
+            remote['entropylab_releases_error'] = str(exc)
+        try:
+            edge = resolve_github_commit(args.entropylab_repo, args.entropylab_branch)
+            try:
+                sums = http_get_bytes(
+                    f'https://raw.githubusercontent.com/{args.entropylab_repo}/{edge["sha"]}/SHA256SUMS.txt',
+                    timeout=20,
+                ).decode('utf-8')
+                edge['html_sha256'] = parse_sha256_text(sums, 'entropylab.html', 'remote SHA256SUMS.txt')
+            except InstallError:
+                edge['html_sha256'] = None
+            remote['entropylab_edge'] = edge
+        except InstallError as exc:
+            remote['entropylab_edge_error'] = str(exc)
+        data['remote'] = remote
+
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
+
     print('=== Configured EntropyLab Pins ===')
     for pin in data['pins']:
         dev = ' [DEV/EXPERIMENTAL]' if pin['development_only'] else ''
@@ -372,11 +1050,43 @@ def cmd_list(args):
         print(f'      commit: {pin["source_commit"]}')
         print(f'      sha256: {pin["html_sha256"]}')
         print(f'      config: {pin["config"]}')
+
     print('\n=== Local RockOS Disk Images (artifacts/) ===')
     if not data['local_images']:
         print('  (none found; build an image or pass --image PATH to verify/flash)')
     for img in data['local_images']:
-        print(f'  - {img["path"]} ({img["size_bytes"]:,} bytes, mode={img["mode"]}, kernel={img["kernel_release"]})')
+        app = img.get('application_release') or 'unknown'
+        print(f'  - {img["path"]} ({img["size_bytes"]:,} bytes, profile={img["runtime_profile"] or img["mode"]}, app={app})')
+
+    if 'remote' in data:
+        rem = data['remote']
+        print(f'\n=== Remote RockOS Releases ({args.rockos_repo}) ===')
+        if rem.get('rockos_releases'):
+            for rel in rem['rockos_releases']:
+                pre = ' [prerelease]' if rel['prerelease'] else ''
+                print(f'  - {rel["tag"]}{pre} ({rel["published_at"] or "-"})')
+        else:
+            err = rem.get('rockos_releases_error')
+            if err and 'HTTP 404' in err:
+                err = 'no public releases yet (or repository is private; export GITHUB_TOKEN if private)'
+            print(f'  ({err or "no published releases yet"})')
+
+        print(f'\n=== Remote EntropyLab Releases ({args.entropylab_repo}) ===')
+        if rem.get('entropylab_releases'):
+            for rel in rem['entropylab_releases']:
+                print(f'  - {rel["tag"]} ({rel["published_at"] or "-"})')
+        else:
+            print(f'  ({rem.get("entropylab_releases_error") or "none"})')
+
+        print(f'\n=== Remote EntropyLab Edge ({args.entropylab_repo}@{args.entropylab_branch}) ===')
+        edge = rem.get('entropylab_edge')
+        if edge:
+            print(f'  commit:  {edge["sha"]}')
+            print(f'  date:    {edge.get("date") or "-"}')
+            print(f'  subject: {edge.get("subject") or "-"}')
+            print(f'  sha256:  {edge.get("html_sha256") or "(no SHA256SUMS.txt at HEAD)"}')
+        else:
+            print(f'  ({rem.get("entropylab_edge_error") or "unavailable"})')
     return 0
 
 
@@ -390,7 +1100,8 @@ def cmd_verify(args):
 
 
 def cmd_devices(args):
-    devices = list_devices(include_all=args.all)
+    backend = get_device_backend()
+    devices = backend.list_devices(include_all=args.all)
     if args.json:
         print(json.dumps(devices, indent=2))
         return 0
@@ -405,55 +1116,334 @@ def cmd_devices(args):
     return 0
 
 
+def download_rockos_release(tag, cache_dir, repo=DEFAULT_ROCKOS_REPO):
+    releases = fetch_github_releases(repo, limit=20)
+    match = next((r for r in releases if r['tag'] == tag), None)
+    if not match:
+        raise InstallError(f'RockOS release tag {tag!r} not found in {repo}')
+    assets = match['assets']
+    img_asset = next(
+        (a for a in assets if a['name'].endswith(('.img', '.img.xz', '.img.gz'))),
+        None,
+    )
+    if not img_asset:
+        raise InstallError(f'No .img/.img.xz/.img.gz asset found in release {tag}')
+    rel_dir = cache_dir / f'rockos-{tag}'
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    img_path = rel_dir / img_asset['name']
+    if not img_path.is_file():
+        print(f'Downloading {img_asset["name"]} ({img_asset["size"]:,} bytes)...')
+        http_download_file(img_asset['download_url'], img_path, timeout=600)
+    for suffix in ('.sha256', '.json', '.asc'):
+        side_name = img_asset['name'] + suffix
+        asset = next((a for a in assets if a['name'] == side_name), None)
+        if asset:
+            http_download_file(asset['download_url'], rel_dir / side_name, timeout=60)
+    for manifest_name in ('SHA256SUMS.txt', 'SHA256SUMS.asc'):
+        asset = next((a for a in assets if a['name'] == manifest_name), None)
+        if asset:
+            http_download_file(asset['download_url'], rel_dir / manifest_name, timeout=60)
+    return img_path
+
+
+def cmd_prepare(args):
+    cache_dir = (args.cache_dir or (ARTIFACTS_DIR / 'install-cache')).resolve()
+    if args.base_release:
+        base_image = download_rockos_release(args.base_release, cache_dir, repo=args.rockos_repo)
+    else:
+        base_image = args.base_image.resolve()
+
+    verify_ns = argparse.Namespace(
+        image=base_image,
+        expected_sha256=args.expected_base_sha256,
+        manifest=args.manifest,
+        sig=args.sig,
+        keyring=args.keyring,
+        report=None,
+    )
+    base_report = verify_artifact(verify_ns)
+    print('=== Base RockOS Image Verified ===')
+    print_verification(base_report, advanced=args.advanced)
+
+    if args.keep_release:
+        if args.output:
+            if base_image.resolve() == args.output.resolve():
+                raise InstallError('--output must differ from --base-image')
+            raw_sha, raw_size = materialise_base_image(base_image, args.output)
+            meta = dict(base_report.get('metadata') or {})
+            meta.update({'sha256': raw_sha, 'output_sha256': raw_sha, 'bytes': raw_size})
+            Path(str(args.output) + '.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
+            Path(str(args.output) + '.sha256').write_text(f'{raw_sha}  {args.output.name}\n', encoding='utf-8')
+            print(f'\nPrepared release image: {args.output} ({raw_size:,} bytes, sha256={raw_sha})')
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix='rockos-el-fetch-') as tmp_str:
+        tmp = Path(tmp_str)
+        if args.edge:
+            print(f'\nResolving latest EntropyLab edge ({args.entropylab_repo}@{args.entropylab_branch})...')
+            html_path, pin = fetch_entropylab_commit(
+                args.entropylab_branch, tmp, repo=args.entropylab_repo,
+                expected_html_sha256=args.expected_html_sha256, channel='edge',
+                allow_missing_sha256sums=args.allow_missing_sha256sums,
+            )
+        elif args.commit:
+            print(f'\nFetching EntropyLab commit {args.commit} from {args.entropylab_repo}...')
+            html_path, pin = fetch_entropylab_commit(
+                args.commit, tmp, repo=args.entropylab_repo,
+                expected_html_sha256=args.expected_html_sha256, channel='commit',
+                allow_missing_sha256sums=args.allow_missing_sha256sums,
+            )
+        elif args.html:
+            html_path, pin = prepare_local_html_pin(
+                args.html, source_commit=args.source_commit,
+                expected_html_sha256=args.expected_html_sha256,
+            )
+        else:
+            raise InstallError('Specify one of --keep-release, --edge, --commit <sha>, or --html <path>')
+
+        output_path = args.output
+        if output_path is None:
+            stem = base_image.name
+            for ext in ('.img.xz', '.img.gz', '.img'):
+                if stem.endswith(ext):
+                    stem = stem[:-len(ext)]
+                    break
+            output_path = cache_dir / f'{stem}-{pin["release"]}.img'
+        output_path = output_path.resolve()
+
+        print(f'\nRepacking partition 2 with {pin["release"]} (prefix & /boot stay bit-for-bit unchanged)...')
+        final_img, derived_meta = repack_image_html(base_image, base_report, html_path, pin, output_path)
+
+    final_report = verify_artifact(argparse.Namespace(
+        image=final_img, expected_sha256=derived_meta['sha256'],
+        manifest=None, sig=None, keyring=None, report=args.report,
+    ))
+    print('\n=== Prepared RockOS Image Ready ===')
+    print_verification(final_report, advanced=args.advanced)
+    return 0
+
+
 def cmd_flash(args):
-    # Always verify image first (fail closed on digest/signature errors).
     report = verify_artifact(args)
     print_verification(report, advanced=args.advanced)
     print('')
+    backend = get_device_backend()
+    return backend.flash_image(
+        Path(report['file']),
+        report['computed_sha256'],
+        args.device,
+        expected_size=args.expected_size,
+        expected_serial=args.expected_serial,
+        write=args.write,
+    )
 
-    device_path = args.device
-    expected_size = args.expected_size
-    expected_serial = args.expected_serial
-    if expected_size is None or expected_serial is None:
-        matches = [d for d in list_devices(include_all=True) if d['path'] == device_path]
-        if len(matches) != 1:
-            raise InstallError(f'Device {device_path} not found in lsblk inventory')
-        dev = matches[0]
-        if expected_size is None:
-            expected_size = dev['size_bytes']
-        if expected_serial is None:
-            expected_serial = dev['serial']
-        if not expected_serial:
-            raise InstallError(
-                f'Device {device_path} has no USB serial; pass --expected-serial explicitly or use a USB SD/UMS reader'
-            )
 
-    cmd = [
-        sys.executable, str(FLASH_SD),
-        '--image', str(Path(report['file'])),
-        '--sha256', report['computed_sha256'],
-        '--device', device_path,
-        '--expected-size', str(expected_size),
-        '--expected-serial', expected_serial,
-        '--write' if args.write else '--check',
-    ]
-    print('Delegating to guarded flasher:')
-    print('  ' + ' '.join(shlex.quote(c) for c in cmd))
-    if args.write and os.geteuid() != 0:
-        print('\nWrite mode requires root privileges. Run the command above with `sudo`.', file=sys.stderr)
-        return 2
-    proc = subprocess.run(cmd, check=False)
-    return proc.returncode
+def cmd_emmc(args):
+    report = verify_artifact(args)
+    print_verification(report, advanced=args.advanced)
+    print('')
+    img_path = Path(report['file'])
+    img_sha = report['computed_sha256']
+    img_size = report['size_bytes']
+
+    if args.method == 'ums':
+        if not args.device:
+            ums_img = ARTIFACTS_DIR / 'recovery-inputs/ODROID-M1S_EMMC2UMS.img'
+            print('=== eMMC Install via USB Mass Storage (UMS) ===')
+            print('1. Boot the ODROID-M1S Lite with an SD card flashed with ODROID-M1S_EMMC2UMS.img')
+            if ums_img.is_file():
+                print(f'   Local UMS utility image available: {ums_img}')
+            print('2. Connect the ODROID micro-USB OTG port to this computer with a data cable.')
+            print('3. Run `rockos-install devices` to identify the ~31.3 GB UMS eMMC disk (e.g. /dev/sdX).')
+            print('4. Re-run with `--device /dev/sdX` (and `--write` under sudo when ready):')
+            print(f'   sudo {shlex.quote(str(Path(__file__).resolve()))} emmc --method ums '
+                  f'--image {shlex.quote(str(img_path))} --device /dev/sdX --write')
+            return 0
+        backend = get_device_backend()
+        return backend.flash_image(
+            img_path, img_sha, args.device,
+            expected_size=args.expected_size,
+            expected_serial=args.expected_serial,
+            write=args.write,
+        )
+
+    if args.method == 'ethernet':
+        if not INSTALL_EMMC.is_file():
+            raise InstallError(f'Missing eMMC helper script: {INSTALL_EMMC}')
+        ssh_bin = find_tool('ssh')
+        gzip_bin = find_tool('gzip')
+        ssh_cmd = [
+            ssh_bin, '-i', str(args.ssh_key),
+            '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+            f'root@{args.host}',
+        ]
+        # Copy scripts/rockos-install-emmc to RAM /tmp on the SD-booted ODROID
+        copy_proc = subprocess.run(
+            ssh_cmd + ['cat > /tmp/rockos-install-emmc && chmod 700 /tmp/rockos-install-emmc'],
+            input=INSTALL_EMMC.read_bytes(), check=False,
+        )
+        if copy_proc.returncode != 0:
+            raise InstallError(f'Failed to copy rockos-install-emmc to root@{args.host} (rc={copy_proc.returncode})')
+
+        remote_args = (
+            f'python3 /tmp/rockos-install-emmc --image - --gzip '
+            f'--size {img_size} --sha256 {img_sha} --device {shlex.quote(args.emmc_device)}'
+        )
+        if not args.write:
+            proc = subprocess.run(ssh_cmd + [remote_args + ' --check && rm -f /tmp/rockos-install-emmc'], check=False)
+            return proc.returncode
+
+        if not args.confirm_emmc_wipe:
+            raise InstallError('Ethernet eMMC --write also requires --confirm-emmc-wipe')
+        print(f'Streaming {img_path.name} ({img_size:,} bytes) gzip-compressed to root@{args.host}:{args.emmc_device}...')
+        gz = subprocess.Popen([gzip_bin, '-1', '-c', str(img_path)], stdout=subprocess.PIPE)
+        remote = subprocess.Popen(
+            ssh_cmd + [remote_args + ' --write --confirm-emmc-wipe && rm -f /tmp/rockos-install-emmc && sync'],
+            stdin=gz.stdout,
+        )
+        assert gz.stdout is not None
+        gz.stdout.close()
+        remote_rc = remote.wait()
+        gz_rc = gz.wait()
+        if gz_rc != 0:
+            raise InstallError(f'Local gzip stream failed (rc={gz_rc})')
+        return remote_rc
+
+    raise InstallError(f'Unsupported eMMC install method: {args.method!r}')
+
+
+def _prompt(label, default=None):
+    suffix = f' [{default}]' if default is not None else ''
+    ans = input(f'{label}{suffix}: ').strip()
+    return ans if ans else (default or '')
+
+
+def cmd_wizard(args):
+    if not sys.stdin.isatty():
+        raise InstallError('Interactive wizard requires a TTY; use explicit subcommands in scripts.')
+    print('=== RockOS Interactive Installer ===')
+    print('Select EntropyLab application channel:')
+    print('  1) Verified existing RockOS image (release / local .img)')
+    print('  2) Experimental Edge (latest OogaBoogaX/entropylab rock commit)')
+    print('  3) Specific EntropyLab commit hash (7-40 hex SHA)')
+    print('  4) Local entropylab.html file (e.g. from npm run reproduce)')
+    choice = _prompt('Channel [1-4]', '1')
+
+    local_imgs = discover_local_images()
+    chosen_image = None
+
+    def pick_local_image(prompt_title):
+        if local_imgs:
+            print(f'\n{prompt_title}:')
+            for idx, item in enumerate(local_imgs, 1):
+                print(f'  {idx}) {item["path"]} (profile={item["runtime_profile"] or item["mode"]}, app={item["application_release"] or "-"})')
+            sel = _prompt('Enter number or full path to .img', '1')
+            if sel.isdigit() and 1 <= int(sel) <= len(local_imgs):
+                return Path(local_imgs[int(sel) - 1]['path'])
+            return Path(sel).expanduser()
+        return Path(_prompt(f'{prompt_title} (full path to .img)')).expanduser()
+
+    advanced = _prompt('Show advanced verification evidence? (y/N)', 'n').lower().startswith('y')
+
+    if choice == '1':
+        chosen_image = pick_local_image('Select RockOS image')
+    elif choice in ('2', '3', '4'):
+        base_img = pick_local_image('Select verified base RockOS image to repack')
+        prep_ns = argparse.Namespace(
+            base_image=base_img, base_release=None, rockos_repo=DEFAULT_ROCKOS_REPO,
+            expected_base_sha256=None, manifest=None, sig=None, keyring=None,
+            keep_release=False, edge=(choice == '2'), commit=None, html=None,
+            source_commit=None, expected_html_sha256=None, allow_missing_sha256sums=False,
+            entropylab_repo=DEFAULT_ENTROPYLAB_REPO, entropylab_branch=DEFAULT_ENTROPYLAB_BRANCH,
+            cache_dir=None, output=None, advanced=advanced, report=None,
+        )
+        if choice == '3':
+            prep_ns.commit = _prompt('EntropyLab commit SHA (7-40 hex chars)')
+            exp = _prompt('Optional independently obtained HTML SHA-256 (Enter to use commit SHA256SUMS.txt)', '')
+            if exp:
+                prep_ns.expected_html_sha256 = exp
+        elif choice == '4':
+            prep_ns.html = Path(_prompt('Path to local entropylab.html')).expanduser()
+            sc = _prompt('Optional 40-hex source commit SHA (Enter to skip)', '')
+            if sc:
+                prep_ns.source_commit = sc
+        out_str = _prompt('Output .img path (Enter for default under artifacts/install-cache/)', '')
+        if out_str:
+            prep_ns.output = Path(out_str).expanduser()
+        rc = cmd_prepare(prep_ns)
+        if rc != 0:
+            return rc
+        if prep_ns.output:
+            chosen_image = prep_ns.output.resolve()
+        else:
+            # Find newest image in install-cache
+            cache_imgs = sorted((ARTIFACTS_DIR / 'install-cache').glob('*.img'), key=lambda p: p.stat().st_mtime)
+            chosen_image = cache_imgs[-1]
+    else:
+        raise InstallError(f'Unknown channel selection: {choice!r}')
+
+    print('\nSelect installation target:')
+    print('  1) Verify only (do not write to any drive)')
+    print('  2) Bootable SD card')
+    print('  3) Onboard eMMC via USB UMS')
+    print('  4) Onboard eMMC via dev Ethernet SSH')
+    target = _prompt('Target [1-4]', '1')
+
+    if target == '1':
+        report = verify_artifact(argparse.Namespace(
+            image=chosen_image, expected_sha256=None, manifest=None, sig=None, keyring=None, report=None,
+        ))
+        print_verification(report, advanced=advanced)
+        return 0
+
+    if target in ('2', '3'):
+        backend = get_device_backend()
+        devs = backend.list_devices(include_all=False)
+        print('\nDetected removable USB drives:')
+        for d in devs:
+            print(f'  {d["path"]}  size={d["size_bytes"]:,}  serial={d["serial"]}  model={d["model"]}  ready={d["flash_eligible"]}')
+        if not devs:
+            print('  (none detected yet)')
+        dev_path = _prompt('Target block device path (e.g. /dev/sdb; Enter to print UMS guide)' if target == '3'
+                           else 'Target block device path (e.g. /dev/sdb)', '')
+        if target == '3' and not dev_path:
+            return cmd_emmc(argparse.Namespace(
+                method='ums', image=chosen_image, device=None, expected_size=None, expected_serial=None,
+                expected_sha256=None, manifest=None, sig=None, keyring=None, advanced=advanced,
+                report=None, write=False,
+            ))
+        do_write = _prompt('Perform destructive write now? (type WRITE to write, Enter for dry-run check)', '') == 'WRITE'
+        return cmd_flash(argparse.Namespace(
+            image=chosen_image, device=dev_path, expected_size=None, expected_serial=None,
+            expected_sha256=None, manifest=None, sig=None, keyring=None, advanced=advanced,
+            report=None, write=do_write,
+        ))
+
+    if target == '4':
+        host = _prompt('ODROID LAN IP', '192.168.1.252')
+        key = Path(_prompt('SSH private key path', str(DEFAULT_DEV_SSH_KEY))).expanduser()
+        do_write = _prompt('Overwrite /dev/mmcblk0 over Ethernet? (type WIPE-EMMC to write, Enter for check)', '') == 'WIPE-EMMC'
+        return cmd_emmc(argparse.Namespace(
+            method='ethernet', image=chosen_image, host=host, ssh_key=key, emmc_device='/dev/mmcblk0',
+            expected_sha256=None, manifest=None, sig=None, keyring=None, advanced=advanced,
+            report=None, write=do_write, confirm_emmc_wipe=do_write,
+        ))
+
+    raise InstallError(f'Unknown target selection: {target!r}')
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
         prog='rockos-install',
-        description='Verify and safely flash RockOS SD/eMMC images (see docs/installer-cli.md).',
+        description='Verify, prepare (--release/--edge/--commit/--html), and safely install RockOS images.',
     )
-    sub = parser.add_subparsers(dest='subcommand', required=True)
+    sub = parser.add_subparsers(dest='subcommand', required=False)
 
-    p_list = sub.add_parser('list', help='List configured EntropyLab pins and local RockOS images')
+    p_list = sub.add_parser('list', help='List configured pins, local images, and optional remote releases/edge')
+    p_list.add_argument('--remote', action='store_true', help='Query GitHub for latest RockOS & EntropyLab releases/edge')
+    p_list.add_argument('--rockos-repo', default=DEFAULT_ROCKOS_REPO, help='GitHub repo for RockOS releases')
+    p_list.add_argument('--entropylab-repo', default=DEFAULT_ENTROPYLAB_REPO, help='GitHub repo for EntropyLab')
+    p_list.add_argument('--entropylab-branch', default=DEFAULT_ENTROPYLAB_BRANCH, help='Branch for EntropyLab edge')
     p_list.add_argument('--json', action='store_true', help='Output JSON')
     p_list.set_defaults(func=cmd_list)
 
@@ -464,7 +1454,7 @@ def build_parser():
 
     def add_verify_args(p, require_image=False):
         if require_image:
-            p.add_argument('--image', required=True, type=Path, help='RockOS .img file to verify and flash')
+            p.add_argument('--image', required=True, type=Path, help='RockOS .img file to verify')
         else:
             target = p.add_mutually_exclusive_group(required=True)
             target.add_argument('--image', type=Path, help='RockOS .img file to verify')
@@ -482,6 +1472,35 @@ def build_parser():
     p_ver.add_argument('--json', action='store_true', help='Output JSON report')
     p_ver.set_defaults(func=cmd_verify)
 
+    p_prep = sub.add_parser(
+        'prepare',
+        help='Verify a base RockOS image and optionally repack it with --edge, --commit <sha>, or local --html',
+    )
+    base_grp = p_prep.add_mutually_exclusive_group(required=True)
+    base_grp.add_argument('--base-image', type=Path, help='Local verified RockOS base image (.img, .img.gz, or .img.xz)')
+    base_grp.add_argument('--base-release', help='Download tagged RockOS release from GitHub Releases')
+    app_grp = p_prep.add_mutually_exclusive_group(required=True)
+    app_grp.add_argument('--keep-release', action='store_true', help='Keep base image EntropyLab release unchanged')
+    app_grp.add_argument('--edge', action='store_true', help='Repack with latest unsigned EntropyLab rock commit')
+    app_grp.add_argument('--commit', help='Repack with a specific EntropyLab commit SHA (7-40 hex chars)')
+    app_grp.add_argument('--html', type=Path, help='Repack with a user-supplied local entropylab.html')
+    p_prep.add_argument('--source-commit', help='Optional 40-hex commit SHA metadata when using --html')
+    p_prep.add_argument('--expected-base-sha256', help='Expected SHA-256 of --base-image')
+    p_prep.add_argument('--expected-html-sha256', help='Independently obtained expected SHA-256 of entropylab.html')
+    p_prep.add_argument('--allow-missing-sha256sums', action='store_true',
+                        help='Allow ancient commits that predate SHA256SUMS.txt')
+    p_prep.add_argument('--manifest', type=Path, help='SHA256SUMS manifest for base image verification')
+    p_prep.add_argument('--sig', type=Path, help='Detached GPG signature (.asc) for base image/manifest')
+    p_prep.add_argument('--keyring', type=Path, help='Public keyring for isolated GPG base image verification')
+    p_prep.add_argument('--rockos-repo', default=DEFAULT_ROCKOS_REPO, help='GitHub repo for --base-release')
+    p_prep.add_argument('--entropylab-repo', default=DEFAULT_ENTROPYLAB_REPO, help='GitHub repo for --edge/--commit')
+    p_prep.add_argument('--entropylab-branch', default=DEFAULT_ENTROPYLAB_BRANCH, help='Branch for --edge')
+    p_prep.add_argument('--cache-dir', type=Path, help='Cache/output directory (default: artifacts/install-cache)')
+    p_prep.add_argument('--output', type=Path, help='Explicit output .img path')
+    p_prep.add_argument('--advanced', action='store_true', help='Show full verification evidence')
+    p_prep.add_argument('--report', type=Path, help='Write JSON verification report for the prepared image')
+    p_prep.set_defaults(func=cmd_prepare)
+
     p_flash = sub.add_parser('flash', help='Verify an image and check or write it to SD / eMMC UMS via scripts/flash-sd')
     add_verify_args(p_flash, require_image=True)
     p_flash.add_argument('--device', required=True, help='Canonical target block device path (e.g. /dev/sdb)')
@@ -492,12 +1511,38 @@ def build_parser():
     mode.add_argument('--write', action='store_true', help='Write image with interactive confirmation and full readback')
     p_flash.set_defaults(func=cmd_flash)
 
+    p_emmc = sub.add_parser('emmc', help='Install a verified RockOS image to onboard eMMC (UMS or dev Ethernet)')
+    add_verify_args(p_emmc, require_image=True)
+    p_emmc.add_argument('--method', choices=('ums', 'ethernet'), default='ums',
+                        help='eMMC install method: ums (USB mass-storage recovery SD) or ethernet (dev-shell SSH)')
+    p_emmc.add_argument('--device', help='Target UMS block device path when using --method ums (e.g. /dev/sdX)')
+    p_emmc.add_argument('--expected-size', type=int, help='Expected UMS target size in bytes')
+    p_emmc.add_argument('--expected-serial', help='Expected UMS target USB serial')
+    p_emmc.add_argument('--host', default='192.168.1.252', help='ODROID LAN IP for --method ethernet')
+    p_emmc.add_argument('--ssh-key', type=Path, default=DEFAULT_DEV_SSH_KEY, help='SSH private key for --method ethernet')
+    p_emmc.add_argument('--emmc-device', default='/dev/mmcblk0', help='Remote eMMC block device for --method ethernet')
+    emmc_mode = p_emmc.add_mutually_exclusive_group()
+    emmc_mode.add_argument('--dry-run', action='store_true', help='Preflight check only (default)')
+    emmc_mode.add_argument('--write', action='store_true', help='Write image to eMMC with full byte-for-byte readback')
+    p_emmc.add_argument('--confirm-emmc-wipe', action='store_true',
+                        help='Required with --method ethernet --write to confirm overwriting eMMC')
+    p_emmc.set_defaults(func=cmd_emmc)
+
+    p_wiz = sub.add_parser('wizard', help='Run interactive guided installer walkthrough')
+    p_wiz.set_defaults(func=cmd_wizard)
+
     return parser
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.subcommand is None:
+        if sys.stdin.isatty():
+            args.func = cmd_wizard
+        else:
+            parser.print_help()
+            return 0
     try:
         return args.func(args)
     except (InstallError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
