@@ -33,25 +33,20 @@ Uses the exact same verified write + byte-for-byte readback flow as SD cards:
 
 ## Method B: Direct On-Board Install When Booted From SD
 
-When booted into RockOS from SD (`/dev/mmcblk1`), onboard eMMC is exposed as `/dev/mmcblk0`. You can run a read-only preflight (`--check`) or guarded write (`--write --confirm-emmc-wipe`) using `scripts/rockos-install-emmc`:
+When booted into RockOS from SD (`/dev/mmcblk1`), onboard eMMC is exposed as `/dev/mmcblk0`. Because the ODROID-M1S Lite has 2 GB RAM, stream the verified image directly over Ethernet SSH (`--image - --gzip --size <bytes>`) so no 2.3 GB file needs to sit in RAM:
 
 ```sh
-# Read-only preflight check (no writes)
-python3 /path/to/rockos-install-emmc \
-  --image /path/to/rockos-image.img \
-  --sha256 <64-hex-sha256> \
-  --device /dev/mmcblk0 \
-  --check
+# 1. Copy the installer to RAM tmpfs and run read-only preflight (--check)
+ssh root@<odroid-ip> 'cat > /tmp/rockos-install-emmc && chmod 700 /tmp/rockos-install-emmc' < scripts/rockos-install-emmc
+ssh root@<odroid-ip> \
+  "python3 /tmp/rockos-install-emmc --image - --gzip --size <bytes> --sha256 <64-hex-sha256> --device /dev/mmcblk0 --check"
 
-# Explicit destructive write with byte-for-byte readback
-sudo python3 /path/to/rockos-install-emmc \
-  --image /path/to/rockos-image.img \
-  --sha256 <64-hex-sha256> \
-  --device /dev/mmcblk0 \
-  --write --confirm-emmc-wipe
+# 2. Stream gzip-compressed image to /dev/mmcblk0 with fsync + BLKFLSBUF + full byte-for-byte readback
+gzip -1 -c <path/to/rockos-image.img> | ssh root@<odroid-ip> \
+  "python3 /tmp/rockos-install-emmc --image - --gzip --size <bytes> --sha256 <64-hex-sha256> --device /dev/mmcblk0 --write --confirm-emmc-wipe"
 ```
 
-`rockos-install-emmc` refuses to run unless the active `/` root is on `SD`, the target has `device/type == MMC` and zero mounted partitions, and the image SHA-256 matches before and after readback.
+`rockos-install-emmc` refuses to run unless the active `/` root is on `SD`, the target has `device/type == MMC` and zero mounted partitions, and the image SHA-256 matches both during streaming and on full readback after `BLKFLSBUF` (also reporting the `[32KiB..3MiB)` SPL/U-Boot prefix SHA-256). Local file mode (`--image /path/to/rockos-image.img`) is also supported when storage permits.
 
 ## Restoring the Ubuntu eMMC Baseline
 

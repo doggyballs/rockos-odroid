@@ -2674,3 +2674,39 @@ Bounds and remaining items:
   `build-sd-management` refuses to attach dev SSH to it, verified manifest &
   sidecar via `scripts/rockos-install verify --advanced`, and audited static +
   ARM64 QEMU runtime air-gap invariants via `scripts/verify-production-image`.
+
+### Native M3 eMMC installation and cold-boot verification — 2026-11-29
+
+- **Upstream PRs submitted under `doggyballs`:** Rebased both EntropyLab
+  branches cleanly onto `OogaBoogaX/entropylab:rock` and opened PR `#1564`
+  (`feat/kiosk-osk`, `b3bd3ebe`, addressed CodeRabbit default-URL test comment)
+  and PR `#1565` (`fix/text-scan-permission-blur`, `1965418b`).
+- **Streamed eMMC write + readback PASS:** Upgraded `scripts/rockos-install-emmc`
+  to stream gzip-compressed images over stdin (`--image - --gzip --size`) with
+  `O_EXCL` + `flock`, `fsync` + `BLKFLSBUF`, full byte-for-byte SHA-256
+  readback, and `[32KiB..3MiB)` SPL/U-Boot prefix SHA-256 verification. With
+  operator authorization, streamed
+  `artifacts/m3-sdmmc-dev-20261129/rockos-m1s-dev-sdmmc-20261129.img`
+  (`2,298,478,592` bytes,
+  `c21068ab63f5c73a248bce7a3e33e2f86f69438549a7c8f5a8a772942d11be6a`) to
+  `/dev/mmcblk0` while booted from SD (`/dev/mmcblk1p2`). Full readback matched
+  byte-for-byte (`c21068ab…`) and `[32KiB..3MiB)` SPL/U-Boot prefix readback
+  matched `7a5c1cd0f556a26097f4fc737529e84e1b38c3806152aa6a5a2626941b790263`.
+- **Native eMMC cold-boot PASS (no SD card inserted):** Operator powered off
+  the ODROID, removed the SD card, and powered back on. Verified directly over
+  Ethernet SSH (`192.168.1.252`, persistent Ed25519 host key matched with no
+  prompt):
+  - `boot_id`: `0a8d46e8-756b-4bc5-9b8c-b7c153a522ad`
+  - Kernel: `5.10.198-rockos-trim3`, `WIFI_BT_MODULES=NONE`
+  - Root: `/dev/mmcblk0p2` (`ext4 ro,relatime`), `mmcblk0` `type=MMC`
+    (`31,293,702,144` bytes), `/etc/rockos/boot-root-uuid`
+    `20217a8a-d3ab-4bdd-b6d0-b9338fadbf5b`; no `/dev/mmcblk1` (SD) present
+  - PID 1 network interfaces: `lo` only
+  - Units: `rockos-splash.service` exited `0/SUCCESS` (`15.772s`),
+    `rockos-kiosk-prepare`, `rockos-kiosk-seat`, and `rockos-kiosk-session` all
+    `active`; Chromium launched `file:///opt/rockos-session/entropylab.html?osk=1`;
+    USB camera `/dev/video0` enumerated cleanly.
+- **Next step:** Test absent-camera boot (`optional: true`) on hardware and
+  proceed to Step 3 (boot dev SD card, stream clean air-gapped M6 production
+  candidate `rockos-m1s-production-v1-rc1-20261129.img` to `/dev/mmcblk0`,
+  remove SD, and complete native air-gapped M6 sign-off).
